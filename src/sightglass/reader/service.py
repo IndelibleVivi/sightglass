@@ -219,6 +219,11 @@ class ReaderService:
             raise ValueError("default_view must be auto or replica")
         self.default_view = default_view
         self._provider = provider
+        # Persisted frontiers from older builds do not prove every permitted tail
+        # was read at the recorded physical generation.
+        self._sync_verified_generation: tuple[
+            tuple[str, tuple[tuple[str, str], ...]], frozenset[str]
+        ] | None = None
         self._operation_provider: ContextVar[WeChatSourceProvider | None] = ContextVar(
             "sightglass_reader_operation_provider", default=None
         )
@@ -1193,7 +1198,14 @@ class ReaderService:
         with self._source_read() as (stack, snapshot):
             accounts = self._read_accounts(snapshot)
             projection_epoch = self._projection_inventory_epoch()
-            if self._source_snapshot_already_indexed(accounts, snapshot):
+            generation = (projection_epoch, snapshot.generation_by_shard)
+            prior = self._sync_verified_generation
+            prior_verified = (
+                prior[1] if prior is not None and prior[0] == generation else None
+            )
+            if prior_verified is not None and self._source_snapshot_already_indexed(
+                accounts, snapshot, verified=prior_verified
+            ):
                 stack.close()
                 return {
                     "schema": "sightglass.source-sync.v1",
@@ -1202,6 +1214,7 @@ class ReaderService:
                     "pending_conversation_count": 0,
                     "conflict_conversation_count": 0,
                 }
+            verified = set(prior_verified or ())
             catalog_read = self._read_catalog(snapshot)
             coverage_state = "complete" if self._catalog_facts(snapshot).complete else "partial"
             plans: list[_SyncConversationPlan] = []
@@ -1311,6 +1324,7 @@ class ReaderService:
             with self._admission(stack):
                 self._persist_catalog(catalog_read, snapshot)
                 for conversation_id in conflicted_conversation_ids:
+                    verified.discard(conversation_id)
                     self.repository.mark_source_conversation_attention(
                         conversation_id=conversation_id,
                         backfill_state=DEGRADED_BACKFILL_STATE,
@@ -1327,6 +1341,10 @@ class ReaderService:
                     )
                     message_count += admitted
                     pending_conversation_count += int(pending)
+                    if pending:
+                        verified.discard(plan.entry.conversation_id)
+                    else:
+                        verified.add(plan.entry.conversation_id)
                 for account_id, _source_account in catalog_read.accounts:
                     account_catalog = [
                         entry
@@ -1334,22 +1352,14 @@ class ReaderService:
                         if entry.account_id == account_id
                         and self.reader.policy.permits(entry.conversation_id)
                     ]
-                    tail_times = self.repository.source_conversation_tail_times(account_id)
                     catalog_caught_up = all(
-                        entry.source.last_message_at_utc is None
-                        or not self._residency_decision(entry.conversation_id).collect_bodies
-                        or (
-                            tail_times.get(entry.conversation_id) is not None
-                            and parse_aware_datetime(entry.source.last_message_at_utc)
-                            <= parse_aware_datetime(str(tail_times[entry.conversation_id]))
-                        )
+                        not self._residency_decision(entry.conversation_id).collect_bodies
+                        or entry.conversation_id in verified
                         for entry in account_catalog
                     )
                     if catalog_caught_up:
-                        # A physical generation is fully admitted only after every
-                        # permitted catalog tail has caught up. Recording all shard
-                        # generations after a bounded partial slice would make the
-                        # next poll no-op and permanently skip another changed chat.
+                        # Session activity is only a scheduling hint. It cannot prove
+                        # the whole sort-key tail was read for this physical generation.
                         self.repository.record_source_shard_states(
                             account_id=account_id,
                             inventory_epoch=snapshot.inventory_digest,
@@ -1380,6 +1390,9 @@ class ReaderService:
                         observed_at=snapshot.fresh_as_of,
                         next_cursor_token=next_cursor_by_account.get(account_id),
                     )
+            # Publish progress only after the snapshot validated and its writes committed.
+            # A restarted service rechecks persisted tails once before skipping them.
+            self._sync_verified_generation = (generation, frozenset(verified))
         return {
             "schema": "sightglass.source-sync.v1",
             "conversation_count": conversation_count,
@@ -1392,6 +1405,8 @@ class ReaderService:
         self,
         accounts: tuple[tuple[str, SourceAccount], ...],
         snapshot: SourceSnapshot,
+        *,
+        verified: frozenset[str],
     ) -> bool:
         """Skip an unchanged native poll only after every permitted chat has a tail."""
 
@@ -1423,6 +1438,8 @@ class ReaderService:
             for conversation_id in permitted & current_catalog:
                 if not self._residency_decision(conversation_id).collect_bodies:
                     continue
+                if conversation_id not in verified:
+                    return False
                 conversation_state = self.repository.source_conversation_state(conversation_id)
                 if (
                     conversation_state is not None

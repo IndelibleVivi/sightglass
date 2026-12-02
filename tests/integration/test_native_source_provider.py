@@ -446,6 +446,7 @@ class NativeSourceProviderTests(unittest.TestCase):
         self,
         *,
         relative: str = "message/message_0.db",
+        conversation: str | None = None,
         local_id: int,
         server_id: int,
         sort_seq: int,
@@ -459,7 +460,7 @@ class NativeSourceProviderTests(unittest.TestCase):
         message = self._connect_new(relative)
         try:
             message.execute(
-                f"INSERT INTO [{self._table_name(self.conversation)}] "
+                f"INSERT INTO [{self._table_name(conversation or self.conversation)}] "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     local_id,
@@ -1742,6 +1743,97 @@ class NativeSourceProviderTests(unittest.TestCase):
         self.assertEqual(second["conversation_count"], 0)
         self.assertEqual(second["message_count"], 0)
         self.assertEqual(second["pending_conversation_count"], 0)
+
+    def test_same_second_appends_reach_both_replica_conversations(self) -> None:
+        group, _member = self._add_group_sender_fixture("-same-second")
+        tools = self._reader_tools(self.conversation, group)
+        tools.service.sync_source_once()
+        fixtures = (
+            (self.conversation, 1_725_000_002, "direct same-second append"),
+            (group, 1_725_000_103, "group same-second append"),
+        )
+        for index, (source_id, timestamp, body) in enumerate(fixtures, start=701):
+            self._insert_message(
+                conversation=source_id, local_id=index, server_id=index + 100,
+                sort_seq=index, create_time=timestamp, content=body,
+            )
+        for _ in range(2):
+            tools.service.sync_source_once(conversation_limit=1)
+
+        for source_id, _timestamp, body in fixtures:
+            with self.subTest(source_id=source_id):
+                account_id = opaque_id("wxacct", self.account_key)
+                conversation_id = opaque_id("wxconv", account_id, source_id)
+                page = tools.wechat_read_messages(
+                    mode="recent", view="replica", conversation_id=conversation_id, limit=5,
+                    projection="detail",
+                )
+                self.assertIn(body, [message["text"] for message in page["messages"]])
+
+    def test_restored_collection_catches_up_without_another_source_write(self) -> None:
+        tools = self._reader_tools()
+        service = tools.service
+        account_id = opaque_id("wxacct", self.account_key)
+        conversation_id = opaque_id("wxconv", account_id, self.conversation)
+        service.sync_source_once()
+        service.residency.set(conversation_id, mode="on_demand")
+        self._insert_message(
+            local_id=701, server_id=801, sort_seq=701, create_time=1_725_000_003,
+            content="append while collection is disabled",
+        )
+        with mock.patch.object(
+            self.provider, "read_range", side_effect=AssertionError("on-demand body read"),
+        ), mock.patch.object(
+            self.provider, "read_recent", side_effect=AssertionError("on-demand body read"),
+        ):
+            result = service.sync_source_once()
+        self.assertEqual(result["conversation_count"], 0)
+        page = tools.wechat_read_messages(
+            mode="recent", view="replica", conversation_id=conversation_id, limit=5,
+            projection="detail",
+        )
+        self.assertNotIn(
+            "append while collection is disabled",
+            [message["text"] for message in page["messages"]],
+        )
+        service.residency.set(conversation_id, mode="keep")
+        service.sync_source_once()
+        page = tools.wechat_read_messages(
+            mode="recent", view="replica", conversation_id=conversation_id, limit=5,
+            projection="detail",
+        )
+        self.assertIn(
+            "append while collection is disabled",
+            [message["text"] for message in page["messages"]],
+        )
+
+    def test_native_sync_rechecks_persisted_tails_once_after_service_restart(self) -> None:
+        tools = self._reader_tools()
+        tools.service.sync_source_once()
+        restarted = self._reader_tools()
+        with mock.patch.object(
+            self.provider, "read_range", wraps=self.provider.read_range,
+        ) as read_range:
+            restarted.service.sync_source_once()
+            self.assertEqual(read_range.call_count, 1)
+            for _ in range(10):
+                self.assertEqual(restarted.service.sync_source_once()["conversation_count"], 0)
+            self.assertEqual(read_range.call_count, 1)
+
+    def test_metadata_only_restart_verifies_the_catalog_once(self) -> None:
+        tools = self._reader_tools()
+        account_id = opaque_id("wxacct", self.account_key)
+        tools.service.scope_summary()
+        tools.service.residency.set(opaque_id("wxconv", account_id, self.conversation),
+                                    mode="on_demand")
+        tools.service.sync_source_once()
+        restarted = self._reader_tools()
+        with mock.patch.object(
+            self.provider, "list_conversations", wraps=self.provider.list_conversations,
+        ) as catalog:
+            for _ in range(2):
+                self.assertEqual(restarted.service.sync_source_once()["conversation_count"], 0)
+            self.assertEqual(catalog.call_count, 1)
 
     def test_native_inbox_reads_the_admitted_index_without_a_new_source_scan(self) -> None:
         tools = self._reader_tools()
