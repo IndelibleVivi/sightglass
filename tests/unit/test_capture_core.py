@@ -676,6 +676,52 @@ class CoreCaptureTests(unittest.TestCase):
         assert position is not None
         self.assertEqual(position.next_sequence, 5)
 
+    def test_changing_catalog_yields_one_verified_tail_then_retries(self) -> None:
+        account = self.repository.account_id_for(self.settings.account_id)
+        direct = self.repository.conversation_id_for(account, "conv_direct")
+        self.service.residency.set(direct, mode="on_demand")
+        self.service.residency.set(self.group, mode="keep")
+        self.start_edge()
+        self.core.sync_once()
+        self.append()
+        self.core._catalog_due = 0.0
+        execute = self.executor._execute
+        operations = []
+
+        def change_catalog_during_read(request, snapshot):
+            response = execute(request, snapshot)
+            operations.append(request.operation)
+            if request.operation == "catalog":
+                with closing(sqlite3.connect(self.source_root / "catalog.db")) as conn:
+                    conn.execute("UPDATE conversations SET title=title || '!' "
+                                 "WHERE source_conversation_id='conv_direct'")
+                    conn.commit()
+            return response
+
+        def assert_drift():
+            with self.assertRaises(SightglassError) as failure:
+                self.core.sync_once()
+            self.assertEqual(failure.exception.code, ErrorCode.SOURCE_GENERATION_CHANGED)
+
+        def replica_bodies():
+            page = self.call("wechat_read_messages", conversation_id=self.group, mode="recent",
+                             view="replica", limit=5, voice="off", include_resources="none")
+            self.assertEqual(page["source_receipt"]["view"], "replica")
+            return [row[4] for row in page["messages"]]
+
+        with mock.patch.object(self.executor, "_execute", side_effect=change_catalog_during_read):
+            assert_drift()
+            self.assertNotIn("Synthetic captured update", replica_bodies())
+            self.assertEqual(self.core.sync_once()["message_count"], 1)
+            self.assertIn("Synthetic captured update", replica_bodies())
+            assert_drift()
+            self.service.residency.set(self.group, mode="on_demand")
+            assert_drift()
+        self.assertEqual(operations, ["catalog", "range", "catalog", "catalog"])
+        # With no collecting tails, recovery must still observe an actual catalog.
+        self.core.sync_once()
+        self.assertGreater(self.core._catalog_due, time.monotonic())
+
     def test_on_demand_catalog_activity_refreshes_without_a_body_capture(self) -> None:
         self.service.residency.set(self.group, mode="on_demand")
         preview = self.service.residency.stock_preview(self.group)

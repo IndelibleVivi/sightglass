@@ -78,6 +78,13 @@ against the ceiling before serialization, including their titles and aliases.
 | `discovery` | One conversation, opaque typed continuation position, limit and optional time bounds | A bounded physical candidate page, canonical verification of captured candidates, exact continuation and scanned-row evidence. |
 | `resource` | One conversation, owning source message, binding-authenticated opaque resource key, exact descriptor and expected resolver revision | One exact resource variant and its full bytes; no owning-message hydration. |
 
+On a background `catalog` failure with `SOURCE_GENERATION_CHANGED`, Core reports
+the error. Its next worker turn can spend one capture on an already known tail
+that current reader policy, residency and Edge egress permit. The following
+turn retries the due catalog. With no eligible tail or recorded catalog, Core
+retries the catalog immediately on that next turn. Only a committed catalog
+refresh starts the normal 30-second interval.
+
 Multi-conversation verification executes under one
 `SourceScope.conversations(account, ids)` session and produces one terminal
 batch. Native token lookup checks the decoded conversation against this declared

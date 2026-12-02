@@ -75,6 +75,7 @@ class CoreCapture:
         )
         self.server = CaptureBrokerServer(self.broker, self.settings.socket_path)
         self._catalog_due = 0.0
+        self._tail_after_catalog_drift = False
         service.resource_service.remote_acquire = self.acquire_resource
         # Canonical transport evidence for reader status: the capture owner, not the
         # reader, owns whether the pinned edge transport is connected. This probe is
@@ -508,17 +509,25 @@ class CoreCapture:
                 self._reject(ticket)
             raise
 
-    def _admit_catalog(self, ticket: PreparedRemoteCapture) -> None:
-        before, after = self._hooks(ticket)
-        with self.service.captured_provider(
-            ticket.provider,
-            before_commit=before,
-            after_commit=after,
-        ):
-            with self.service._source_read() as (stack, snapshot):
-                catalog = self.service._read_catalog(snapshot)
-                with self.service._admission(stack):
-                    self.service._admit_catalog_metadata(catalog, snapshot)
+    def _sync_catalog(self) -> None:
+        ticket = None
+        try:
+            ticket = self._submit({"operation": "catalog", "account_id": self.settings.account_id})
+            before, after = self._hooks(ticket)
+            with self.service.captured_provider(
+                ticket.provider, before_commit=before, after_commit=after
+            ):
+                with self.service._source_read() as (stack, snapshot):
+                    catalog = self.service._read_catalog(snapshot)
+                    with self.service._admission(stack):
+                        self.service._admit_catalog_metadata(catalog, snapshot)
+        except BaseException as exc:
+            if ticket is not None and ticket.durable_ack is None:
+                self._reject(ticket)
+            if isinstance(exc, SightglassError) and exc.code == ErrorCode.SOURCE_GENERATION_CHANGED:
+                self._tail_after_catalog_drift = True
+            raise
+        self._catalog_due = time.monotonic() + 30.0
 
     def sync_once(self) -> dict[str, Any]:
         result = {
@@ -530,15 +539,12 @@ class CoreCapture:
         }
         self.service.reader.require_active()
         self.service.residency.release_expired_leases(limit=100)
-        if time.monotonic() >= self._catalog_due:
-            ticket = self._submit({"operation": "catalog", "account_id": self.settings.account_id})
-            try:
-                self._admit_catalog(ticket)
-            except BaseException:
-                if ticket.durable_ack is None:
-                    self._reject(ticket)
-                raise
-            self._catalog_due = time.monotonic() + 30.0
+        # A changing catalog gets retried after one eligible narrow capture,
+        # even when the worker's error backoff spans the entire catalog interval.
+        try_tail = self._tail_after_catalog_drift
+        self._tail_after_catalog_drift = False
+        if not try_tail and time.monotonic() >= self._catalog_due:
+            self._sync_catalog()
             return result
         account_id = self.service.repository.account_id_for(self.settings.account_id)
         entries = [
@@ -548,11 +554,14 @@ class CoreCapture:
             and self.service._residency_decision(str(row["conversation_id"])).collect_bodies
             and str(row["source_conversation_id"]) in self.settings.conversations
         ]
-        if not entries:
-            return result
-        catalog_state = self.service.repository.source_catalog_state(account_id)
+        catalog_state = (
+            self.service.repository.source_catalog_state(account_id) if entries else None
+        )
         if catalog_state is None:
-            self._catalog_due = 0.0
+            if try_tail:
+                self._sync_catalog()
+            elif entries:
+                self._catalog_due = 0.0
             return result
         ordered = sorted(entries, key=lambda row: str(row["conversation_id"]))
         cursor = self.service._decode_catalog_cursor(
