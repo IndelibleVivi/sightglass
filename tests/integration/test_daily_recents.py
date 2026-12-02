@@ -75,11 +75,11 @@ class DailyRecentsTests(unittest.TestCase):
         with self.repository.database.transaction() as connection:
             connection.execute("UPDATE messages SET body_available=0")
 
-    def append_direct(self, index: int = 0) -> str:
+    def append_direct(self, index: int = 0, *, text: str = "Synthetic new direct message") -> str:
         identity = "synthetic-new-direct-recent" + (f"-{index}" if index else "")
         row = _row(identity, "conv_direct", f"2026-10-25T00:00:{index:02d}+00:00",
                    1 + index, 10_001 + index, 1,
-                   "Synthetic new direct message", sender="wxid_demo_member",
+                   text, sender="wxid_demo_member",
                    shown_as="Synthetic Direct Contact")
         with closing(sqlite3.connect(self.source_root / "messages-1.db")) as connection:
             connection.execute(
@@ -352,7 +352,9 @@ class DailyRecentsTests(unittest.TestCase):
         self.start_edge()
 
     def test_real_stdio_opens_a_body_free_direct_contact_without_refresh_arguments(self):
-        target = self.append_direct()
+        original_text = "Synthetic stdio first message"
+        reply_text = "Synthetic stdio later reply"
+        target = self.append_direct(text=original_text)
         self.release_bodies()
         self.prepare_catalog_daemon()
         with closing(sqlite3.connect(self.source_root / "catalog.db")) as connection:
@@ -413,12 +415,13 @@ class DailyRecentsTests(unittest.TestCase):
                             "include_resources": "none",
                         }))
                         self.assertEqual(page["source_receipt"]["view"], "fresh")
+                        self.assertEqual(page["messages"][0][4], original_text)
                         row = self.daemon.tools.service.repository.message_position_row(
                             page["messages"][0][0])
                         self.assertEqual(row["source_message_id"], target)
                         self.assertEqual(page["conversation"]["id"], item["conversation_id"])
 
-                        reply = self.append_direct(1)
+                        reply = self.append_direct(1, text=reply_text)
                         update_args = {
                             "conversation_id": item["conversation_id"], "mode": "updates",
                             "limit": 5, "voice": "off", "include_resources": "none",
@@ -433,11 +436,18 @@ class DailyRecentsTests(unittest.TestCase):
                                 "wechat_read_messages", request))
                             self.assertEqual(update["source_receipt"]["view"], "fresh")
                             ids = tuple(message[0] for message in update["messages"])
-                            observed = {entry["source_message_id"] for entry in
-                                        self.daemon.tools.service.repository.frozen_message_rows(ids)}
+                            rows = self.daemon.tools.service.repository.frozen_message_rows(ids)
                             ack = update["page"]["delivery_id"]
                             self.assertIsNotNone(ack)
-                            if reply in observed:
+                            source_reply_ids = [row["message_id"] for row in rows
+                                                if row["source_message_id"] == reply]
+                            visible_reply_ids = [row[0] for row in update["messages"]
+                                                 if row[4] == reply_text]
+                            self.assertEqual(visible_reply_ids, source_reply_ids)
+                            if visible_reply_ids:
+                                self.assertEqual(
+                                    update["conversation"]["id"], item["conversation_id"]
+                                )
                                 break
                         else:
                             self.fail("ordinary stdio updates did not reach the new source reply")
