@@ -285,10 +285,10 @@ reader check is reported truthfully and exits 2. Resuming reuses the same privat
 corpus/intents instead of submitting them again.
 
 Measured: **55/55** full values/metadata/namespace readbacks, pending=0, and
-**13/13** relevant contexts on the ordinary first page (`limit=10`). Every focus
+**13/13** relevant contexts on the benchmark's first page (`limit=10`). Every focus
 ID recovered through current canonical admission; reader cursors, deliveries,
 voice jobs and resource jobs stayed unchanged. Top-one correctness was **3/13**;
-the two original aggregate links were together in context **4**. The median
+the two expected hosts occurred together in relevant context **4**. The median
 query time was **1.9684 s**, including query encoding, ANN, admission and context
 projection on this small corpus. Float32 sidecar payload was **225,280 bytes**;
 remote physical/billing bytes and 100k-scale costs remain unmeasured.
@@ -296,7 +296,7 @@ remote physical/billing bytes and 100k-scale costs remain unmeasured.
 The earlier diagnostic used `limit=3`: first-page hits were 11/13, with a long
 weak discussion boosted by cumulative semantic ranks. The v1 acceptance recipe takes the
 best semantic rank per context and makes structural preferences secondary. The
-acceptance run explicitly uses the product's default ten-context page and reports
+acceptance run explicitly requests ten contexts (the reader now defaults to three) and reports
 top-one independently; a larger page must not be presented as improved model
 precision. Temporal neighbors can still mix topics. This is candidate-recall
 acceptance for the fixed corpus, not a real-account or universal quality guarantee.
@@ -340,7 +340,7 @@ regenerate through the scripts above.
 
 ## `cloudflare-semantic-retrieval-v2.json`
 
-The same generator, corpus, thirteen queries, strict expected IDs and default
+The same generator, corpus, thirteen queries, strict expected IDs and explicit
 ten-context page were rerun through the formal adapter/canonical reader. Message
 recipe v2 removes duplicate canonical fields and does not encode empty inputs or
 unknown display placeholders. **53/55** messages had eligible textual inputs; all
@@ -350,13 +350,19 @@ without document re-encoding or re-upload; the final run used 13 query encodes,
 13 ANN calls and two readback calls, all HTTP 200.
 
 Unchanged strict-ID results: first page **13/13**, top-one **5/13** (v1: 3/13),
-aggregate original links together in context **3** (v1: 4), median end-to-end
+both expected aggregate hosts together in relevant context **3** (v1: 4), median end-to-end
 query **1.8618 s**. Law, sleep and poster queries improved; the mixed-alias query
 lost its strict top-one hit. Related train/vector/project discussions still
 compete, and a legitimate alternate topic may fail the strict fixture oracle.
 These labels and queries were not relaxed or tuned. No new scoring formula or
 learned weights were selected. This small shared corpus is not an independent
 holdout or universal quality guarantee; context representation remains open.
+
+The current runner also requires an expected focus ID with its exact generated
+text on the first page of every case. One relevant aggregate context must contain
+both full raw and normalized URLs on their respective messages, and both anchors
+must reopen those messages with their original text. These checks run before the
+reader-state comparison. The archived v1/v2 reports predate the content checks.
 
 ## `semantic-admission-100k.json` and `semantic-admission-100k-before.json`
 

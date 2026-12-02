@@ -182,9 +182,10 @@ context expansion. Recipe v2 encodes distinct nonempty canonical fields and
 excludes unknown display placeholders; skipped rows still advance bounded capture.
 A previous recipe sidecar is preserved/refused until an operator replaces it while
 stopped. In the unchanged global corpus, strict top-one rose from 3/13 to 5/13,
-all 13 first-page hits remained, and aggregate original links moved from context4
-to context3. This is an input-evidence correction, not a solved context-relevance
-claim; related-topic ambiguity and context representations remain open.
+all 13 first-page hits remained at the benchmark's explicit limit of ten, and the
+two expected aggregate hosts occurred together in relevant context 3 (previously
+4). Exact URL, message text and anchor readback belong to the current benchmark
+gate. Related-topic ambiguity and context representations remain open.
 The direct-seeded offline 100k manifest/canonical query benchmark rejected changed
 input, recalled state and stale epoch, preserved reader state, and exposed/fixed
 full-history neighbor/snapshot scans using existing indexes. Cloud ANN quality and
