@@ -408,8 +408,8 @@ class ReaderTools:
         return self._safe(
             "wechat_find_links",
             lambda: self.service.retrieval.find_links(
-                query=query, account_id=account_id, conversation_ids=tuple(conversation_ids or ()),
-                domains=tuple(domains or ()), hints=tuple(hints or ()), after=after,
+                query=query, account_id=account_id, conversation_ids=conversation_ids,
+                domains=domains, hints=hints, after=after,
                 before=before, cursor=cursor, reading_token=reading_token, limit=limit,
                 view=view,
             ), scope_kind="link_catalog",
@@ -434,9 +434,9 @@ class ReaderTools:
         return self._safe(
             "wechat_retrieve",
             lambda: self.service.retrieval.retrieve(
-                concept=concept, hints=tuple(hints or ()), account_id=account_id,
-                conversation_ids=tuple(conversation_ids or ()),
-                participant_ids=tuple(participant_ids or ()), kinds=tuple(kinds or ()),
+                concept=concept, hints=hints, account_id=account_id,
+                conversation_ids=conversation_ids,
+                participant_ids=participant_ids, kinds=kinds,
                 count_hint=count_hint, after=after, before=before, cursor=cursor,
                 reading_token=reading_token, limit=limit,
                 view=view,

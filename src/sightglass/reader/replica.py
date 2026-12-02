@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import json
 import re
 from dataclasses import dataclass
@@ -402,7 +401,7 @@ class ReplicaReader:
         self, tool: str, arguments: dict[str, Any],
     ) -> PreparedFreshDiscovery:
         selected = {key: value for key, value in arguments.items() if key != "response_profile"}
-        selected["view"] = "fresh"
+        selected = self.service.retrieval.discovery_arguments(tool, {**selected, "view": "fresh"})
         if tool == "wechat_find_links":
             page = self.service.retrieval._find_links(**selected)
         elif tool == "wechat_retrieve":
@@ -417,15 +416,8 @@ class ReplicaReader:
             tool, page, tuple(sorted(ids)), self.service._materialized_cursor_revision(),
             self.service._projection_inventory_epoch(),
             int(page["source_receipt"]["freshness"]["observation_watermark"]),
-            self._discovery_digest(tool, selected),
+            self.service._scope_digest(selected),
         )
-
-    def _discovery_digest(self, tool: str, arguments: dict[str, Any]) -> str:
-        method = (self.service.retrieval._find_links if tool == "wechat_find_links"
-                  else self.service.retrieval._retrieve)
-        bound = inspect.signature(method).bind(**arguments)
-        bound.apply_defaults()
-        return self.service._scope_digest(dict(bound.arguments))
 
     def captured_discovery_page(
         self, tool: str, arguments: dict[str, Any],
@@ -434,7 +426,7 @@ class ReplicaReader:
         if prepared is None:
             return None
         if (not isinstance(prepared, PreparedFreshDiscovery) or prepared.tool != tool
-                or prepared.request_digest != self._discovery_digest(tool, arguments)):
+                or prepared.request_digest != self.service._scope_digest(arguments)):
             raise SightglassError(ErrorCode.QUERY_INVALID)
         if (prepared.policy_revision != self.service._materialized_cursor_revision()
                 or prepared.epoch != self.service._projection_inventory_epoch()):

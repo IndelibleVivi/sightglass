@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass
 from datetime import timedelta
@@ -603,14 +604,14 @@ class RetrievalService:
         }
 
     def find_links(self, *, view: str | None = None, **arguments: Any) -> dict[str, Any]:
+        selected = self.discovery_arguments("wechat_find_links", {"view": view, **arguments})
         revision = self.service._materialized_cursor_revision()
-        result = self.service.replica.captured_discovery_page(
-            "wechat_find_links", {"view": view, **arguments})
+        result = self.service.replica.captured_discovery_page("wechat_find_links", selected)
         if result is None:
-            result = self._find_links(view=view, **arguments)
+            result = self._find_links(**selected)
         if self.service.resolve_view(view) == "fresh":
-            scope = self._scope(arguments.get("account_id"), arguments.get("conversation_ids", ()),
-                                (), arguments.get("after"), arguments.get("before"))
+            scope = self._scope(selected["account_id"], selected["conversation_ids"],
+                                (), selected["after"], selected["before"])
             self.service.replica.validate_fresh(scope, result, policy_revision=revision)
         return result
 
@@ -852,17 +853,41 @@ class RetrievalService:
         return target if isinstance(target, str) else None
 
     def retrieve(self, *, view: str | None = None, **arguments: Any) -> dict[str, Any]:
+        selected = self.discovery_arguments("wechat_retrieve", {"view": view, **arguments})
         revision = self.service._materialized_cursor_revision()
-        result = self.service.replica.captured_discovery_page(
-            "wechat_retrieve", {"view": view, **arguments})
+        result = self.service.replica.captured_discovery_page("wechat_retrieve", selected)
         if result is None:
-            result = self._retrieve(view=view, **arguments)
+            result = self._retrieve(**selected)
         if self.service.resolve_view(view) == "fresh":
-            scope = self._scope(arguments.get("account_id"), arguments.get("conversation_ids", ()),
-                                arguments.get("participant_ids", ()), arguments.get("after"),
-                                arguments.get("before"))
+            scope = self._scope(selected["account_id"], selected["conversation_ids"],
+                                selected["participant_ids"], selected["after"], selected["before"])
             self.service.replica.validate_fresh(scope, result, policy_revision=revision)
         return result
+
+    def discovery_arguments(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Bind one representation for local execution and remote capture."""
+        if tool == "wechat_find_links":
+            method = self._find_links
+            array_fields = ("conversation_ids", "domains", "hints")
+        elif tool == "wechat_retrieve":
+            method = self._retrieve
+            array_fields = ("conversation_ids", "participant_ids", "hints", "kinds")
+        else:
+            raise SightglassError(ErrorCode.QUERY_INVALID)
+        try:
+            bound = inspect.signature(method).bind(**arguments)
+        except TypeError as exc:
+            raise SightglassError(ErrorCode.QUERY_INVALID) from exc
+        bound.apply_defaults()
+        for field in array_fields:
+            values = bound.arguments[field]
+            if values is None:
+                values = ()
+            if (not isinstance(values, (list, tuple))
+                    or any(not isinstance(value, str) for value in values)):
+                raise SightglassError(ErrorCode.QUERY_INVALID)
+            bound.arguments[field] = tuple(values)
+        return bound.arguments
 
     def _retrieve(
         self,

@@ -127,6 +127,11 @@ automatically acknowledges a delivery or deletes an already committed winner.
 
 ## Read views and operation capture
 
+For `wechat_find_links` and `wechat_retrieve`, an omitted optional filter array,
+JSON `null` and `[]` select the same scope. A fresh capture binds that scope before
+choosing candidates and reuses it when validating the returned page. A signed
+continuation accepts these equivalent spellings and rejects a different filter.
+
 消息读取、literal search、`find_links`、`retrieve`、inbox 与 conversation discovery 接受可选 `view="replica"|"fresh"`。
 `ReaderService(default_view="auto")` 保留既有本机默认行为：符合条件的 message/cache reads
 使用本地 projection，普通 search/cold discovery 沿用下面的 source preparation contract。
