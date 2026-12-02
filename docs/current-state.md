@@ -1,10 +1,19 @@
 # Current state
 
-Updated: 2026-10-30. This page owns current source, candidate and publication status.
+Updated: 2026-12-03. This page owns current source, candidate and publication status.
 Installation authorization, account metrics, host details, receipts and operational
 history belong in private operator records outside Git.
 
 ## Source and supported scope
+
+The December source changes cover three generated reader journeys. Fresh link
+and concept queries accept omitted optional arrays through stdio and reopen the
+returned links' source messages. Native bounded rotation collects same-second
+appends across conversations and picks up messages after collection resumes.
+After catalog generation drift, a paired Core gives one already authorized
+collecting tail a turn before its next catalog attempt. Daily stdio checks now
+compare the displayed first message and the subsequent reply before testing
+pending replay and ACK. Installed deployments retain their own acceptance record.
 
 Mac-side connection/control diagnostics from source `8b4f657` passed both hosted
 jobs in [40869985781](https://github.com/IndelibleVivi/sightglass/actions/runs/40869985781)
