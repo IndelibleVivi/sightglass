@@ -1,0 +1,152 @@
+# Sightglass v2 — 本机快照、朴素 CLI 与对话簇混合检索规格
+
+**日期：2026-12-26**
+**状态：已接受的 v2 目标规格（设计基线；尚未切换 `src/` 与 `swift/` 运行代码）**
+**前代基线：`0.1.0.dev1`（[SPEC.md](SPEC.md) v0.4，仍对应当前磁盘上的源码与历史记录）**
+
+本文档定义 Sightglass v2 的目标架构、命令行契约、密钥与版本边界、本地检索方案和实施切片。文中出现的会话名与联系人（如“友人甲”“示例乙”“读书群”）均为合成占位。软件与功能性代码沿用 `AGPL-3.0-only` 许可，独立文档与图示沿用 `CC BY-NC-SA 4.0`（见 [LICENSING.md](../LICENSING.md)）；复用任何 WGO 机制或代码时，必须保留 [NOTICE.md](../NOTICE.md) 与 [WGO-REUSE-MAP.md](WGO-REUSE-MAP.md) 的溯源边界。规格本身不授予真实账号访问、密钥读取、部署或外部数据发送权限。
+
+---
+
+## 0. 一句话定义与代际取舍
+
+Sightglass v2 是运行在 macOS 本机的只读微信底层底座、支持无密钥调用的朴素 CLI、附件解析器与本地对话簇混合检索引擎，整体代码体量控制在约 2,500–3,500 行（替代 v0.4 膨胀至数万行的跨机同步架构）。
+
+核心判断只有一条：当主要阅读方能够直接在本机执行命令、或在受控隔离环境中调用本机 CLI、或通过 tailnet SSH 访问这台 Mac 时，没有必要在远端 VPS 再维护一份 `window.db` 副本、有序 spool、签名游标与逐条云端向量索引。真正需要长期稳固的，是把 macOS 容器权限、APFS 只读快照、密钥隔离、消息身份归属、附件 CAS 与高召回检索做干净。
+
+### 0.1 退场与保留
+
+| 维度 | v0.4 退场项 | v2 保留与承接项 |
+| --- | --- | --- |
+| 部署拓扑 | 双机 `Mac Edge + Linux Core`、SSH 远端恢复加密卷、`window.db` v10 副本、64 MiB `EdgeSpool` | 单机 macOS 唯一只读源；跨设备通过受限 SSH `ForceCommand` 直调只读命令，不在远端复制状态 |
+| 读取协议 | 13 工具、`replica`/`fresh` 与 `resident`/`recent` 状态矩阵、不可变 delivery 文件、`ack_delivery_id`、30 天 `request_id` 重放账本 | 朴素无状态 `sightglass` CLI（JSONL 输出），以及可选的薄封装无状态 `sightglass-mcp`（5 个工具） |
+| 语义检索 | 按单条消息切片、后台向 Cloudflare Vectorize 持续上传与维护远端向量空间 | 按时间簇切分对话窗口，本地 `float16` 向量存储 + 词法候选 + RRF + 查询时重排；外发仅保留逐会话显式 opt-in |
+| 版本控制 | `Info.plist` 硬编码 `SUPPORTED_PROFILES`，微信小版本升级即阻断旧分片读取 | 数据面校验（SQLCipher page-1 HMAC 与表结构探测）与密钥提取 profile 解耦 |
+| 安全与语义底线 | — | 全程 `mode=ro` + `query_only`，零微信写入、零重签/注入、零隐式抓 URL；私聊同分片 `Name2Id` 映射优先于 `status`；引用回复与有界转发 `<recordinfo>` 解析；V2 `.dat` 图片解码与本地 `SpeechAnalyzer` 语音转写；SHA-256 私有 CAS（`0700`/`0600`）；验收不得使用 Pro 模型替代普通模型 |
+
+### 0.2 与 WGO 的边界
+
+Sightglass v2 承担 macOS 上唯一的微信只读源、加密快照与本地附件 CAS 管家角色。下游知识整理工具（如 `we-groupchat-obsidian`）负责群聊归档、主题演进与 Obsidian 投影，可直接消费 Sightglass 的快照或 CLI 输出，不再各自维护一套重复的微信容器权限、SQLCipher 解密、密钥缓存或图片解码实现。
+
+---
+
+## 1. 双层本机架构：Steward 与无密钥朴素 CLI
+
+```mermaid
+flowchart LR
+    WC["WeChat Container\n(read-only, TCC protected)"] --> ST["Sightglass Steward\n(sightglass-app · resident)"]
+    ST --> SNAP["APFS CoW Snapshot\n~/.sightglass/db_snapshot/"]
+    ST --> CAS["SHA-256 CAS\n~/.sightglass/cas/"]
+    ST --> IDX["Local Window Index\n~/.sightglass/index/"]
+    ST --> SOCK["query.sock\n(owner-only Unix socket)"]
+    SOCK --> CLI["sightglass CLI\n(stateless JSONL)"]
+    SNAP -. "fallback (owner shell)" .-> CLI
+    CLI --> SH["Local Shell / Agents"]
+    CLI --> SB["Sandboxed Task Runner\n(no keys / no DB access)"]
+    CLI --> SSH["Tailnet SSH ForceCommand\n(sightglass-ssh-readonly)"]
+    CLI --> MCP["Optional Thin MCP\n(5 stateless tools)"]
+```
+
+### 1.1 Sightglass Steward（`sightglass-app`）
+
+Steward 是运行在当前用户 GUI 会话中的单一签名长驻进程（菜单栏 App 或等价常驻助手），独自持有三类敏感边界：对 `~/Library/Containers/com.tencent.xinWeChat` 的 macOS App Data 访问授权、私有密钥缓存 `keys.json`（`0600`）与 `image_aes_key`。
+
+APFS 写时复制加密快照发布在 `~/.sightglass/db_snapshot/`：Steward 按默认 300 秒周期（最低可调至 30 秒，并接受按需 `--refresh` 触发）检查 `contact/contact.db`、`session/session.db`、`message/(biz_)?message_*.db`（含 `message_fts.db`）及其 `-wal` 伴生文件的 `(inode, mtime_ns, size)`。有变化时，它在独立子进程内以 `ulimit -f 0` 运行 `/bin/cp -c`，逐一校验非空文件的 `ATTR_CMNEXT_CLONEID` 与源文件一致（避免静默退化为全量字节拷贝），显式拒绝明文 SQLite 源，最后在 `flock` 保护下通过 `renamex_np(RENAME_SWAP)` 与私有 manifest `.sightglass-snapshot.json` 一并原子发布。整个快照过程对微信库零写入、零 checkpoint 干扰，也不在同卷上制造双份数据块占用。
+
+除了落盘快照，Steward 同时监听仅限当前用户访问的 Unix socket `~/.sightglass/query.sock`，作为无密钥本地查询代理（Keyless Local Query Broker）。所有查询、解密、附件提取与本地索引读取都在 Steward 进程内完成，仅把结构化结果写回 socket。这直接解决了半云端、半本地或严格沙盒化任务运行器（sandboxed task runner）的痛点：任务进程无需读取 macOS Keychain、`keys.json` 或任何原始 `.db` 文件，只要获准调用 `sightglass` CLI 并连接 `query.sock`，就能以无密钥方式稳定读取微信上下文。
+
+### 1.2 `sightglass` 朴素 CLI（双模式解析）
+
+CLI 自身不保存业务状态，按以下顺序选择执行通道：
+
+- **Mode A · 无密钥 Broker 模式（默认）**：当 `~/.sightglass/query.sock` 可达时，CLI 只发送结构化只读请求并流式输出 JSONL，调用方进程零密钥接触；附带 `--refresh` 时，先请求 Steward 执行一次有界快照检查再读。
+- **Mode B · 本机快照直读回退**：当 Steward 暂时停止或暂停、且调用方本身拥有当前 macOS 用户的私有目录读取权时，CLI 对 `~/.sightglass/` 加 `flock(LOCK_SH)`，核对 `.sightglass-snapshot.json` manifest，仅把本次查询所需的分片解密到进程独占的 `0700` 临时目录，并在正常退出、`SIGTERM` 或 `SIGHUP` 时确定性清理明文副本。沙盒任务若无权读取 `keys.json`，在 Steward 离线时直接返回 `steward_unavailable`，绝不降级猜测或静默空返回。
+
+### 1.3 跨设备与宿主薄适配
+
+- **Tailnet / SSH `ForceCommand`（`sightglass-ssh-readonly`）**：为远端对等节点（remote peer over tailnet）配置独立 SSH 公钥，在 `authorized_keys` 中绑定 `command="..."` 并开启 `no-pty`、`no-port-forwarding`。该包装脚本不拼接 shell，只接受受约束的只读子命令参数，按命名 caller profile 强制执行会话白名单/黑名单、单次行数上限与 `--raw-urls` 开关。Mac 离线或休眠时直接返回传输层离线错误，不在远端缓存或冒充最新副本。
+- **可选薄封装 MCP（`sightglass-mcp`）**：面向仅支持 MCP 的客户端，保留不超过约 200 行的无状态 stdio 桥接，直接映射 `wechat_status`、`wechat_sessions`、`wechat_read`、`wechat_search`、`wechat_resource` 五个只读工具。桥接层不维护服务端游标、`ack_delivery_id` 或独立数据库，也不含任何 SQL、解析或身份合并逻辑。
+
+---
+
+## 2. 朴素命令行契约
+
+### 2.1 全局 I/O 与错误规则
+
+stdout 严格只输出 UTF-8 JSONL（每行一条完整 JSON 对象）；查询成功但无命中时输出零行且退出码为 `0`。进度信息与调试日志禁止进入 stdout。错误与陈旧告警统一以单行 JSON 对象写入 stderr（例如 `{"error":"<code>","message":"..."}` 或 `{"warning":"snapshot_stale",...}`），失败返回非零退出码。
+
+默认情况下，普通消息与会话摘要输出对 URL 做脱敏（剥离凭据、query 与 fragment）；只有在明确授权且显式传入 `--raw-urls`（且 caller profile 允许）时，才返回观察到的原始 URL。产品绝不访问任何消息内 URL，也不主动下载微信尚未落地本机的远程资源。
+
+### 2.2 子命令接口
+
+| 命令 | 关键参数 | 行为与输出契约 |
+| --- | --- | --- |
+| `sightglass status` | `[--diagnostic]` | 报告快照状态（`published_at`、`checked_at`、`latest_file_at`、`stale`）、分片密钥可读性（`verified_shards`、`unreadable_shards`）、微信 bundle 版本（仅作诊断信息，不阻断已验证分片）、Broker 在线状态、CAS 占用与本地语义索引覆盖范围。 |
+| `sightglass sessions` | `[--limit 20] [--kind all\|direct\|group] [--refresh]` | 列出最近活跃的私聊与群聊。每行含稳定 `chat_id`、`kind`（`direct`/`group`）、显示名称 `name`、带时区 ISO-8601 `time` 和脱敏摘要 `summary`。 |
+| `sightglass contacts` | `[--query Q]` | 按备注、昵称或原生 ID 检索联系人；不同规范 ID 即使重名也逐条保留，绝不合并。 |
+| `sightglass groups` | `[--query Q]` | 按群备注、群名或 `@chatroom` ID 检索群聊；无名群保留稳定编号与原始 ID。 |
+| `sightglass read <chat>` | `[--limit 100] [--hours H] [--around TS_OR_MSG_ID] [--after TS] [--before TS] [--context 20] [--speaker WHO] [--raw-urls] [--refresh]` | 按时间正序输出指定会话消息。`--around` 以时间戳或 `sgmsg_...` ID 为锚点向前后各取 `--context` 条，解决大群搜索后无法展开后续讨论的问题；`--speaker` 按已验证成员身份过滤；私聊优先依据同分片 `Name2Id` 映射判断发送方，无法核实时保持未解析状态而不误标为本人。每行固定输出 `time`、`msg_id`、`chat_id`、`chat`、`sender_id`、`sender`、`kind`、`text`，存在时附带 `reply_to`、有界 `forwarded_items` 与 `resources` 数组（绝不丢弃附件元数据）。 |
+| `sightglass search <query...>` | `[--scope all\|groups\|direct] [--chats A,B] [--days 30] [--after TS] [--before TS] [--mode auto\|lexical\|hybrid\|semantic] [--rerank] [--window 3] [--limit 30] [--raw-urls]` | **默认 `--scope all`，同时覆盖私聊与群聊**（避免静默漏掉私聊）。返回按相关性排序的命中窗口，每行含 `chat_id`、`chat`、`focus_msg_id`、`window_start`、`window_end`、`score`、`retrieval_mode`、窗口内消息列表以及可直接复用的 `read_around` 建议参数。无结果不等于全历史不存在，stderr 或诊断元数据须保留时间窗与索引覆盖信息。 |
+| `sightglass resource <msg_id>` | `[--index 0] [--view meta\|path\|text\|preview] [--stage-dir DIR]` | 按消息与序号解析附件。命中私有 CAS（`~/.sightglass/cas/sha256/...`）时直接复用；冷附件由 Steward 按需从 `msg/file`、V2 `.dat`（`msg/attach`）解码或经 macOS `SpeechAnalyzer` 将 SILK 语音转为带标注的文本派生结果。`--stage-dir DIR` 将只读副本克隆或复制到调用方获准访问的沙盒目录，供无家目录权限的任务读取 PDF 或图片。 |
+
+---
+
+## 3. 微信版本演进与密钥生命周期
+
+v0.4 的教训之一，是把“微信应用版本精确匹配”写死在读取入口前，导致每一次常规自动更新（如 `4.1.x → 4.2.x`）都把明明仍能解开的旧分片一并锁死。
+
+v2 严格拆分两层事实：
+
+1. **数据面可读性**：打开每个分片前只做 SQLCipher page-1 HMAC 校验与表结构探测（`PRAGMA table_info`）。只要现有缓存密钥能通过校验且表结构可读，Steward 与 CLI 就继续正常服务，仅在 `status` 中把新的 `CFBundleShortVersionString` / `CFBundleVersion` 记作观测信息。
+2. **密钥提取 profile**：与具体微信构建绑定的内存偏移、签名掩码或提取流程，只在出现新分片缺密钥、密钥轮换或 page-1 校验失败时触发。失效分片进入明确的 `key_refresh_required` 状态，不影响其他已验证分片的可读性。
+
+所有数据库密钥与 `image_aes_key` 仍仅存于 macOS Keychain 或 `0600` 私有文件，禁止进入命令行参数、环境变量日志、快照 manifest 或 Git 仓库。
+
+---
+
+## 4. 本机对话簇混合检索与重排
+
+### 4.1 为什么按对话簇切片，而不是逐条消息向量化
+
+即时通讯里的单条消息极短、充满口语指代和情绪气泡（如“哈哈哈”“确实”“看楼上”）。按单条消息建向量不仅让索引体积虚增约 8–10 倍，还会让大量无信息短句挤占召回前排。
+
+v2 默认以**对话窗口（dialogue window）**为最小语义检索单元：在同一会话内按时间排序，相邻消息间隔超过 20 分钟即切开新簇；单簇目标长度为 8–15 条消息（或约 800 字符），超长连续讨论按 2 条消息重叠切分。每段窗口拼接为 `[HH:MM] 发言者: 正文`，同时并入本地观察到的链接域名/标题与附件文件名（不含远程抓取）。每个窗口绑定 `(chat_id, shard_generation, start_msg_id, end_msg_id, recipe_id)`，作为可随时删掉重建的派生索引。
+
+### 4.2 词法、稠密向量与重排链路
+
+- **词法通道**：对窗口文本与可用 `message_fts_v4_*_content` 构建/查询中文 1/2/3-gram 与英文/数字/标识符 token。`--mode lexical` 支持严格子串 `AND`；`hybrid` 与 `auto` 的候选阶段采用放宽后的 BM25 / n-gram `OR` 召回（取 top 80–120 窗口），防止 agent 传入三四个关键词时因一个同义词未命中而整批归零。
+- **稠密通道**：本地索引存于 `~/.sightglass/index/semantic.sqlite` 与定长 `float16` 向量文件。以 25,000 个窗口、1024 维计算，原始向量体量约 50 MiB；在 Apple Silicon 上直接通过 SIMD / NumPy 做全量余弦扫描耗时低于 15 ms，无需常驻云端向量数据库或跨机同步队列。
+- **融合与重排**：用 Reciprocal Rank Fusion（RRF）合并词法与稠密候选。显式传入 `--rerank`（或 `auto` 且本地/获准 reranker 可用）时，以 `bge-reranker-v2-m3` 同级交叉编码器对 top-N `(query, window_text)` 对精排。语义索引未启用、正在构建或 reranker 不可用时，明确降级为 `lexical_only`，并在结果元数据中报告真实 `retrieval_mode` 与 `coverage`。
+
+### 4.3 隐私分级（三档可选）
+
+| 档位 | 运行位置 | 网络外发 | 适用范围 |
+| --- | --- | --- | --- |
+| Tier 1 · 本机推理（默认推荐） | 本机 Apple Silicon（MLX / ONNX / 本地 `llama.cpp`，如 `bge-m3`、`Qwen3-Embedding-0.6B`、`bge-reranker-v2-m3`） | 零外发 | 全部已开启检索的私聊与群聊 |
+| Tier 2 · 自建私有端点 | 算力归操作者所有的 OpenAI 兼容 `/v1/embeddings` 或 `/v1/rerank`（loopback 或 tailnet 隧道） | 仅限私有内网 | 明确配置后的会话 |
+| Tier 3 · 外部托管 API（严格 opt-in） | 第三方托管模型（如 Workers AI 或其他 API） | 仅白名单文本与 query | 仅限显式写入 `semantic_egress_allowlist` 的精确会话列表，默认关闭 |
+
+---
+
+## 5. 文档与视觉重制准则
+
+v2 同步收紧仓库的写作与视觉标准：
+
+- **文档**：以人可直接读完的紧凑中英双语说明为准。命令参数、状态码和覆盖边界优先落进简洁表格，不再堆叠数百行重复的运维免责叙事；历史验收按日期和来源记录，不把合成测试绿灯冒充为真实宿主可用。
+- **视觉（`V2-M4`）**：保留两片珠光玻璃夹窄缝的原始 `mark.svg` 作为视觉锚点，在合适光学比例下重做封面与架构图。采用日间瓷白/浅纸编辑风格与衬线标题层次，替换 v1 厚重拼板式 `banner.png` 与出现文字穿线的 `architecture.svg`；任何 SVG 交付前必须在常见阅读宽度与灰度下渲染目检，确认零穿线、零裁切。
+
+---
+
+## 6. 实施切片与旧版退场路线
+
+v2 施工按五个可独立验证的切片推进，每片均须以合成加密 SQLCipher 夹具和普通模型（禁止 Pro 替代）验证消费端实际输出正文，而不是仅校验 ID 或状态位：
+
+| 切片 | 范围 | 验收判据 |
+| --- | --- | --- |
+| `V2-M0` | Steward APFS `cp -c` 加密快照发布器、page-1 解耦分片读取器、无密钥 `query.sock` broker、`sightglass` 基础命令（`status`/`sessions`/`contacts`/`groups`/`read` 尾部） | 合成加密分片上完成零字节克隆、manifest 校验、版本变更不误锁分片、无密钥调用成功与离线明确报错 |
+| `V2-M1` | 同分片 `Name2Id` 私聊归属、引用回复/有界转发/链接解析、`--around`/`--after`/`--before`/`--context`/`--speaker` 上下文切片、caller ACL profile | 覆盖同名消歧、同秒排序、私聊不误标本人、URL 默认脱敏与 `--raw-urls` 授权边界 |
+| `V2-M2` | `resource` 子命令、SHA-256 私有 CAS、V2 `.dat` 图片解码、macOS `SpeechAnalyzer` SILK 语音转写、冷附件经 Steward 按需物化、`--stage-dir` 沙盒交付 | 合成图片/PDF/文本与 `say` 合成语音端到端可读；沙盒目录交付不泄露密钥或无关附件 |
+| `V2-M3` | 对话簇切片器、本地词法 1/2/3-gram + `float16` 向量索引、RRF 融合、`bge-reranker-v2-m3` 同级重排、`sightglass search`（默认 `--scope all`） | 合成语料上验证同义口语召回、私聊不漏搜、未命中不伪造存在、缺索引时显式降级 `lexical_only` |
+| `V2-M4` | `sightglass-ssh-readonly` `ForceCommand` 包装、可选 `<200` 行无状态 `sightglass-mcp`、退役 v0.4 `window.db`/`EdgeSpool`/Vectorize 路径、中英 README 与封面/架构图重制 | 普通模型完成端到端真实阅读验收；`uv build` 与 wheel 检查通过；SVG 视觉目检零穿线 |
+
+在 `V2-M0`–`V2-M4` 落地并完成切换前，当前分支上已存在的 `0.1.0.dev1` 代码与 `docs/SPEC.md`（v0.4）仍保留为对照基线，不在此设计提交中提前删除。

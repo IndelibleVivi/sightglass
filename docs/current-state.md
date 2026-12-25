@@ -1,8 +1,19 @@
 # Current state
 
-Updated: 2026-10-30. This page owns current source, candidate and publication status.
+Updated: 2026-12-26. This page owns current source, candidate and publication status.
 Installation authorization, account metrics, host details, receipts and operational
 history belong in private operator records outside Git.
+
+## v2 architecture re-spec: adopted (design baseline)
+
+The v2 target specification in [SPEC-V2.md](SPEC-V2.md) was adopted on
+2026-12-26 as the redesign baseline. It replaces the dual-machine `window.db` /
+`EdgeSpool` / 13-tool cursor-ACK / Cloudflare Vectorize model with a single-Mac
+APFS CoW encrypted snapshot steward, a keyless local `query.sock` broker for
+sandboxed task runners, a plain stateless `sightglass` CLI, local dialogue-window
+hybrid retrieval with optional reranking, and a thin tailnet/MCP adapter layer.
+No `src/` or `swift/` code has switched yet; `0.1.0.dev1` (v0.4) remains the
+codebase on disk until tranches `V2-M0`–`V2-M4` land.
 
 ## Source and supported scope
 

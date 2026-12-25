@@ -2,7 +2,8 @@
 
 ## Spec authority
 
-- Canonical specification: [SPEC.md](SPEC.md), accepted revision v0.4. It states the complete product contract, including capabilities not yet implemented.
+- Active next-generation target specification: [SPEC-V2.md](SPEC-V2.md) (2026-12-26, `design-accepted / pre-implementation`), defining tranches `V2-M0`–`V2-M4` (APFS encrypted snapshot Steward, keyless `query.sock`, plain `sightglass` CLI, attachment CAS staging, local dialogue-window hybrid IR, thin adapters, and visual/prose reset). The `SG-001`–`SG-062` ledger below documents the frozen `0.1.0.dev1` (v0.4) baseline until v2 cutover.
+- Canonical v0.4 specification: [SPEC.md](SPEC.md), accepted revision v0.4. It states the complete v0.4 product contract, including capabilities not yet implemented.
 - This ledger retains the M0–M7 scope and subsequent reader/resource/voice extensions. A milestone slice never narrows the specification.
 - [Current state](current-state.md) owns current source and publication status. Installation authorization, account metrics and live acceptance receipts remain in private operator records outside Git.
 

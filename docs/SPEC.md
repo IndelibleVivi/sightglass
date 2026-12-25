@@ -5,6 +5,8 @@
 **产品名：Sightglass**\
 **状态：已接受的产品规格；本轮已接受扩展见 [Retrieval extension](RETRIEVAL-SPEC.md)，2026-10-04 选择性驻留／离线瘦身扩展见同一文档；实现与限制见 [Current state](current-state.md)**
 
+> **v2 目标架构已立项（2026-12-26）。** 下一代架构规格已记录在 [SPEC-V2.md](SPEC-V2.md)（单机 APFS 加密快照 Steward、无密钥 `query.sock`、朴素 `sightglass` CLI 与本地对话簇混合检索），将替代本文件的双机 `window.db` / 13 工具游标 ACK 方案。在 v2 代码完成切换前，本文件保留作为当前 `0.1.0.dev1`（v0.4）代码的参考基线。
+
 公开示例中的人物、会话和称呼均为合成占位。该规格表达产品目标，不授予任何真实账号访问权限；实际访问必须由账号 owner 显式授权。
 
 v0.4 preflight 修正：冻结 WGO baseline、稳定/可变身份证据分层、显式时间语义、coverage-aware on-demand hydrate、observation-based updates、exact pending-delivery replay、资源稳定绑定，以及真实 canary 前 daemon gate。
