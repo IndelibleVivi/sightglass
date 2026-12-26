@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/banner.png" alt="Sightglass — 让对话进入视野" width="100%"></p>
 
-[English](README.md) · **简体中文** · [v2 规格](docs/SPEC-V2.md) · [架构](docs/ARCHITECTURE.md) · [MCP 契约](docs/MCP-CONTRACT.md) · [运维](docs/OPERATIONS.md)
+[English](README.md) · **简体中文** · [v2 规格](docs/SPEC-V2.md) · [Task 用法](docs/TASK-HOW-TO.md) · [架构](docs/ARCHITECTURE.md) · [MCP 契约](docs/MCP-CONTRACT.md) · [运维](docs/OPERATIONS.md)
 
 # Sightglass
 

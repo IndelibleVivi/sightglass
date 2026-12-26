@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/banner.png" alt="Sightglass — Your conversations, in view." width="100%"></p>
 
-**English** · [简体中文](README.zh-CN.md) · [Spec v2](docs/SPEC-V2.md) · [Architecture](docs/ARCHITECTURE.md) · [MCP contract](docs/MCP-CONTRACT.md) · [Operations](docs/OPERATIONS.md)
+**English** · [简体中文](README.zh-CN.md) · [Spec v2](docs/SPEC-V2.md) · [Task how-to](docs/TASK-HOW-TO.md) · [Architecture](docs/ARCHITECTURE.md) · [MCP contract](docs/MCP-CONTRACT.md) · [Operations](docs/OPERATIONS.md)
 
 # Sightglass
 
