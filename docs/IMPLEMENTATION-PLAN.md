@@ -2,7 +2,7 @@
 
 ## Spec authority
 
-- Active next-generation target specification: [SPEC-V2.md](SPEC-V2.md) (2026-12-26). On `spec/v2-local-first`, tranches `V2-M0`, `V2-M1`, and `V2-M2` are implemented in the isolated subpackage `src/sightglass/v2/` behind the new `sightglass` console entrypoint (`sightglassd`/`sightglassctl`/`sightglass-mcp`/`sightglass-pair` remain intact until `V2-M4` cutover). `V2-M3` (dialogue-window hybrid IR) and `V2-M4` (thin SSH/MCP adapters, v0.4 retirement, and README/SVG reset) remain next. The `SG-001`–`SG-062` ledger below documents the retained `0.1.0.dev1` (v0.4) baseline until v2 cutover.
+- Active next-generation target specification: [SPEC-V2.md](SPEC-V2.md) (2026-12-26). On `spec/v2-local-first`, tranches `V2-M0`–`V2-M3` are implemented in the isolated subpackage `src/sightglass/v2/` behind the `sightglass` console entrypoint (`sightglassd`/`sightglassctl`/`sightglass-mcp`/`sightglass-pair` remain intact until `V2-M4` cutover). `V2-M4` (thin SSH/MCP adapters, v0.4 retirement, and README/SVG reset) remains next. The `SG-001`–`SG-062` ledger below documents the retained `0.1.0.dev1` (v0.4) baseline until v2 cutover.
 - Canonical v0.4 specification: [SPEC.md](SPEC.md), accepted revision v0.4. It states the complete v0.4 product contract, including capabilities not yet implemented.
 - This ledger retains the M0–M7 scope and subsequent reader/resource/voice extensions. A milestone slice never narrows the specification.
 - [Current state](current-state.md) owns current source and publication status. Installation authorization, account metrics and live acceptance receipts remain in private operator records outside Git.

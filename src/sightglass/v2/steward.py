@@ -11,11 +11,14 @@ import socket
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
+from sightglass.runtime.secrets import KeychainSecretStore
 from sightglass.runtime.source_access import (
     ReceiverContext,
+    SourceAccessError,
     SourceAccessLease,
     account_identity_from_source_root,
     derive_receiver_proof,
@@ -26,7 +29,9 @@ from sightglass.source.macos_wechat.keys import read_keychain_secret
 from .config import CallerProfile, KeyStore, V2Home, load_v2_config
 from .engine import V2Engine
 from .errors import V2Error
+from .ids import parse_timestamp
 from .resources import V2ResourceManager
+from .search import V2SearchIndex
 from .snapshot import SnapshotPublisher
 
 _MAX_REQUEST_BYTES = 64 * 1024
@@ -90,6 +95,8 @@ def dispatch_request(
     request: dict[str, Any],
     *,
     broker_online: bool,
+    search_index: V2SearchIndex | None = None,
+    last_refresh_error: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Execute one structured read-only v2 request against either execution backend."""
     op = str(request.get("op") or "")
@@ -101,6 +108,7 @@ def dispatch_request(
         row, warnings = engine.status(
             diagnostic=bool(args.get("diagnostic", False)),
             broker_online=broker_online,
+            last_refresh_error=last_refresh_error,
         )
         return [row], warnings
     if op == "sessions":
@@ -142,6 +150,49 @@ def dispatch_request(
             stage_dir=str(args["stage_dir"]) if args.get("stage_dir") is not None else None,
         )
         return [row], warnings
+    if op == "search":
+        idx = (
+            search_index if search_index is not None else V2SearchIndex(engine.home, config=config)
+        )
+        chats_raw = args.get("chats")
+        chats = [str(c) for c in chats_raw] if isinstance(chats_raw, list) else None
+        days = int(args["days"]) if args.get("days") is not None else 30
+        return idx.search(
+            engine,
+            str(args.get("query") or ""),
+            profile,
+            scope=str(args.get("scope", "all")),
+            chats=chats,
+            days=days,
+            after=str(args["after"]) if args.get("after") is not None else None,
+            before=str(args["before"]) if args.get("before") is not None else None,
+            mode=str(args.get("mode", "auto")),
+            rerank=bool(args.get("rerank", False)),
+            window=int(args.get("window", 3)),
+            limit=int(args.get("limit", 30)),
+            raw_urls=bool(args.get("raw_urls", False)),
+        )
+    if op == "index":
+        idx = (
+            search_index if search_index is not None else V2SearchIndex(engine.home, config=config)
+        )
+        chats_raw = args.get("chats")
+        chats_set = {str(c) for c in chats_raw if c} if isinstance(chats_raw, list) else None
+        days = int(args["days"]) if args.get("days") is not None else 90
+        after_ts: int | None = None
+        if args.get("after"):
+            after_ts = parse_timestamp(str(args["after"]), engine.timezone)
+        elif days > 0:
+            after_ts = int(time.time() - days * 86400)
+        receipt = idx.sync_windows(
+            engine,
+            after_ts=after_ts,
+            chats=chats_set,
+            embed=bool(args.get("embed", False)),
+            rebuild=bool(args.get("rebuild", False)),
+        )
+        warnings = list(receipt.pop("warnings", []))
+        return [receipt], warnings
     raise V2Error("invalid_argument", f"unsupported op: {op}")
 
 
@@ -162,7 +213,10 @@ def _open_optional_source_access(
                 "config_invalid",
                 "source_access requires receiver_proof or relay_secret_keychain_account",
             )
-        secret = read_keychain_secret(keychain_acct)
+        try:
+            secret = KeychainSecretStore().get(keychain_acct)
+        except Exception:
+            secret = read_keychain_secret(keychain_acct)
         ctx = ReceiverContext(
             source_instance_id=instance_id,
             account_id=account_id,
@@ -175,12 +229,19 @@ def _open_optional_source_access(
         if bool(sa.get("include_shared_config", False))
         else None
     )
-    return SourceAccessLease(
-        helper_path,
-        account,
-        expected_shared_config=shared,
-        receiver_proof=proof,
-    )
+    try:
+        return SourceAccessLease(
+            helper_path,
+            account,
+            expected_shared_config=shared,
+            receiver_proof=proof,
+        )
+    except SourceAccessError as exc:
+        # macOS reboot can shift st_dev minor number; allow direct read-only access
+        # if the current GUI session already holds TCC read permission.
+        if exc.code == "source_access_account_binding_changed" and os.access(source_root, os.R_OK):
+            return None
+        raise
 
 
 class StewardService:
@@ -246,6 +307,8 @@ class StewardService:
             voice_helper_path=self.voice_helper_path,
             voice_locale=self.voice_locale,
         )
+        self.search_index = V2SearchIndex(home, config=self.config)
+        self.last_refresh_error: str | None = None
         self.publisher = (
             SnapshotPublisher(
                 home,
@@ -268,7 +331,9 @@ class StewardService:
         if self.publisher is None:
             return None
         with self._refresh_lock:
-            return self.publisher.refresh()
+            result = self.publisher.refresh()
+            self.last_refresh_error = None
+            return result
 
     def _acquire_lock(self) -> None:
         self.home.ensure_private_dirs()
@@ -301,6 +366,8 @@ class StewardService:
             self.config,
             request,
             broker_online=True,
+            search_index=self.search_index,
+            last_refresh_error=self.last_refresh_error,
         )
         for warn in warnings:
             _send_frame(conn, {"type": "warning", **warn})
@@ -362,16 +429,24 @@ class StewardService:
         while not self._stop_event.wait(self.interval_seconds):
             try:
                 self.refresh_snapshot()
-            except Exception:
-                # Keep serving last valid published snapshot; next cycle retries.
-                pass
+            except V2Error as exc:
+                self.last_refresh_error = exc.code
+            except Exception as exc:
+                self.last_refresh_error = type(exc).__name__
 
     def start(self, *, install_signals: bool = False) -> None:
         self._acquire_lock()
         try:
             if self.source_root is not None:
-                self._source_lease = _open_optional_source_access(self.config, self.source_root)
-                self.refresh_snapshot()
+                try:
+                    self._source_lease = _open_optional_source_access(self.config, self.source_root)
+                    self.refresh_snapshot()
+                except (V2Error, OSError) as exc:
+                    if not self.home.manifest_path.is_file():
+                        raise
+                    self.last_refresh_error = (
+                        exc.code if isinstance(exc, V2Error) else type(exc).__name__
+                    )
             self._bind_socket()
             if install_signals and threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):

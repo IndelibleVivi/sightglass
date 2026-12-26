@@ -124,6 +124,12 @@ class V2Engine:
         self._cached_generation: str | None = None
         self._cached_conns: dict[str, Any] = {}
         self._cached_verify: tuple[list[str], list[dict[str, str]]] | None = None
+        self._cached_contacts: dict[str, tuple[str, str]] | None = None
+        self._cached_sessions: dict[str, tuple[int, int]] | None = None
+        self._cached_shard_meta: dict[
+            str, tuple[frozenset[str], dict[int, str], frozenset[str]]
+        ] = {}
+        self._cached_table_cols: dict[tuple[str, str], frozenset[str]] = {}
         self._snapshot_lock_fd: int | None = None
         self._temp_dir: Path | None = None
         self._decrypted_paths: dict[str, Path] = {}
@@ -182,6 +188,10 @@ class V2Engine:
                 pass
         self._cached_conns.clear()
         self._cached_verify = None
+        self._cached_contacts = None
+        self._cached_sessions = None
+        self._cached_shard_meta.clear()
+        self._cached_table_cols.clear()
         self._cached_generation = None
 
     def invalidate_cache(self) -> None:
@@ -377,13 +387,19 @@ class V2Engine:
             return list(verified), [dict(x) for x in unreadable]
 
     def _warnings_for_unreadable(self, unreadable: list[dict[str, str]]) -> list[dict[str, Any]]:
-        if not unreadable:
+        relevant = [
+            item
+            for item in unreadable
+            if item.get("shard") in {"contact/contact.db", "session/session.db"}
+            or _MSG_SHARD_RE.fullmatch(str(item.get("shard") or ""))
+        ]
+        if not relevant:
             return []
         return [
             {
                 "warning": "unreadable_shards",
-                "message": f"{len(unreadable)} shard(s) require key refresh or schema inspection",
-                "shards": unreadable,
+                "message": f"{len(relevant)} shard(s) require key refresh or schema inspection",
+                "shards": relevant,
             }
         ]
 
@@ -398,8 +414,54 @@ class V2Engine:
                 )
         return verified, unreadable
 
+    def _semantic_index_status(self) -> dict[str, Any]:
+        db_path = self.home.index_dir / "semantic.sqlite"
+        if not db_path.is_file() or db_path.is_symlink():
+            return {
+                "present": False,
+                "windows": 0,
+                "dense_vectors": 0,
+                "embed_recipe": None,
+                "indexed_at": None,
+            }
+        try:
+            conn = sqlite3.connect(f"file:{quote(str(db_path), safe='/')}?mode=ro", uri=True)
+            try:
+                win_count = int(conn.execute("SELECT COUNT(*) FROM windows").fetchone()[0])
+                dense_count = int(
+                    conn.execute("SELECT COUNT(*) FROM windows WHERE vec_slot >= 0").fetchone()[0]
+                )
+                meta = {
+                    str(r[0]): str(r[1])
+                    for r in conn.execute("SELECT key, value FROM meta").fetchall()
+                }
+            finally:
+                conn.close()
+            return {
+                "present": True,
+                "windows": win_count,
+                "dense_vectors": dense_count,
+                "embed_recipe": meta.get("embed_recipe") or None,
+                "indexed_at": meta.get("indexed_at") or None,
+            }
+        except sqlite3.Error:
+            return {
+                "present": True,
+                "windows": 0,
+                "dense_vectors": 0,
+                "embed_recipe": None,
+                "indexed_at": None,
+            }
+
+    def snapshot_generation_id(self) -> str:
+        return str(self._manifest().get("generation_id") or "")
+
     def status(
-        self, *, diagnostic: bool = False, broker_online: bool = False
+        self,
+        *,
+        diagnostic: bool = False,
+        broker_online: bool = False,
+        last_refresh_error: str | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         manifest = self._manifest()
         verified, unreadable = self.verify_shards()
@@ -419,7 +481,6 @@ class V2Engine:
                 if item.is_file() and not item.is_symlink():
                     cas_objects += 1
                     cas_bytes += item.stat().st_size
-        index_present = (self.home.index_dir / "semantic.sqlite").is_file()
         row: dict[str, Any] = {
             "snapshot": {
                 "generation_id": manifest.get("generation_id"),
@@ -434,14 +495,20 @@ class V2Engine:
             or read_wechat_bundle_info(self.wechat_plist),
             "broker_online": broker_online,
             "cas": {"objects": cas_objects, "bytes": cas_bytes},
-            "semantic_index": {"present": index_present, "windows": 0},
+            "semantic_index": self._semantic_index_status(),
         }
         if diagnostic:
             row["timezone"] = self.timezone
             row["mode"] = "broker" if self.cache_connections else "direct_snapshot"
+            if last_refresh_error is not None:
+                row["last_refresh_error"] = last_refresh_error
         return row, self._warnings_for_unreadable(unreadable)
 
     def _contacts_map(self) -> dict[str, tuple[str, str]]:
+        self._manifest()
+        with self._lock:
+            if self.cache_connections and self._cached_contacts is not None:
+                return self._cached_contacts
         with self.open_shard("contact/contact.db") as conn:
             rows = conn.execute("SELECT username, nick_name, remark FROM contact").fetchall()
         result: dict[str, tuple[str, str]] = {}
@@ -449,9 +516,16 @@ class V2Engine:
             username = str(row["username"] or "")
             if username:
                 result[username] = (str(row["nick_name"] or ""), str(row["remark"] or ""))
+        with self._lock:
+            if self.cache_connections:
+                self._cached_contacts = result
         return result
 
     def _sessions_map(self) -> dict[str, tuple[int, int]]:
+        self._manifest()
+        with self._lock:
+            if self.cache_connections and self._cached_sessions is not None:
+                return self._cached_sessions
         with self.open_shard("session/session.db") as conn:
             rows = conn.execute(
                 "SELECT username, last_timestamp, COALESCE(unread_count, 0) AS unread_count "
@@ -465,11 +539,18 @@ class V2Engine:
                     int(row["last_timestamp"] or 0),
                     max(0, int(row["unread_count"] or 0)),
                 )
+        with self._lock:
+            if self.cache_connections:
+                self._cached_sessions = result
         return result
 
     def _shard_tables_and_names(
         self, relative: str
     ) -> tuple[frozenset[str], dict[int, str], frozenset[str]]:
+        self._manifest()
+        with self._lock:
+            if self.cache_connections and relative in self._cached_shard_meta:
+                return self._cached_shard_meta[relative]
         with self.open_shard(relative) as conn:
             msg_tables = frozenset(
                 str(r[0])
@@ -491,13 +572,30 @@ class V2Engine:
                 ).fetchall():
                     if row[1]:
                         id_to_name[int(row[0])] = str(row[1])
-        return msg_tables, id_to_name, frozenset(id_to_name.values())
+        value = (msg_tables, id_to_name, frozenset(id_to_name.values()))
+        with self._lock:
+            if self.cache_connections:
+                self._cached_shard_meta[relative] = value
+        return value
 
     def _table_columns(self, relative: str, table: str) -> frozenset[str]:
+        key = (relative, table)
+        with self._lock:
+            if self.cache_connections and key in self._cached_table_cols:
+                return self._cached_table_cols[key]
         with self.open_shard(relative) as conn:
-            return frozenset(
+            cols = frozenset(
                 str(r[1]) for r in conn.execute(f"PRAGMA table_info([{table}])").fetchall()
             )
+        with self._lock:
+            if self.cache_connections:
+                self._cached_table_cols[key] = cols
+        return cols
+
+    def catalog_entries(
+        self, profile: CallerProfile
+    ) -> tuple[list[ConversationEntry], list[dict[str, Any]]]:
+        return self._catalog(profile)
 
     def _catalog(
         self, profile: CallerProfile
@@ -581,11 +679,13 @@ class V2Engine:
             raise V2Error("invalid_argument", f"invalid session kind: {kind}")
         bounded = profile.clamp_limit(limit)
         entries, warnings = self._catalog(profile)
+        filtered = [e for e in entries if kind == "all" or e.kind == kind]
+        active = [e for e in filtered if e.last_timestamp > 0]
+        inactive = [e for e in filtered if e.last_timestamp <= 0]
+        selected = active[: bounded + 5] + inactive[: max(0, bounded - len(active))]
         contacts = self._contacts_map()
         rows: list[dict[str, Any]] = []
-        for entry in entries:
-            if kind != "all" and entry.kind != kind:
-                continue
+        for entry in selected:
             ts, summary = self._latest_summary(entry, contacts)
             rows.append(
                 {
@@ -806,6 +906,8 @@ class V2Engine:
         before_ts: int | None = None,
         limit: int | None = None,
         desc: bool = False,
+        extra_where: str | None = None,
+        extra_params: tuple[Any, ...] = (),
     ) -> list[RawMessageRecord]:
         table = msg_table_name(entry.username)
         cols = self._table_columns(shard, table)
@@ -821,6 +923,9 @@ class V2Engine:
         if before_ts is not None:
             clauses.append("create_time <= ?")
             params.append(before_ts)
+        if extra_where:
+            clauses.append(f"({extra_where})")
+            params.extend(extra_params)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "DESC" if desc else "ASC"
         limit_sql = "LIMIT ?" if limit is not None else ""
@@ -972,6 +1077,34 @@ class V2Engine:
         target = next(iter(matching_ids))
         return [r for r in records if r.sender_id == target]
 
+    def read_records_range(
+        self,
+        entry: ConversationEntry,
+        *,
+        after_ts: int | None = None,
+        before_ts: int | None = None,
+        limit: int | None = None,
+        desc: bool = False,
+    ) -> list[RawMessageRecord]:
+        contacts = self._contacts_map()
+        recs: list[RawMessageRecord] = []
+        for shard in entry.shards:
+            recs.extend(
+                self._read_shard_records(
+                    entry,
+                    shard,
+                    contacts,
+                    after_ts=after_ts,
+                    before_ts=before_ts,
+                    limit=limit,
+                    desc=desc,
+                )
+            )
+        return self._merge_and_dedupe(recs)
+
+    def project_record(self, rec: RawMessageRecord, *, raw_urls: bool) -> dict[str, Any]:
+        return self._project_record(rec, raw_urls=raw_urls)
+
     def read(
         self,
         chat: str,
@@ -1001,23 +1134,39 @@ class V2Engine:
             cutoff = int(time.time() - hours * 3600)
             after_ts = cutoff if after_ts is None else max(after_ts, cutoff)
 
-        all_recs: list[RawMessageRecord] = []
-        for shard in entry.shards:
-            all_recs.extend(
-                self._read_shard_records(
-                    entry,
-                    shard,
-                    contacts,
-                    after_ts=after_ts if not around else None,
-                    before_ts=before_ts if not around else None,
-                )
-            )
-        merged = self._merge_and_dedupe(all_recs)
-
         if around:
-            anchor_idx: int | None = None
             if around.startswith("sgmsg_"):
-                decode_msg_id(around)  # validate syntax
+                anchor_rec, _ = self.locate_message_raw(around, profile)
+                if anchor_rec.chat_username != entry.username:
+                    raise V2Error(
+                        "message_not_found", f"anchor message not found in chat: {around}"
+                    )
+                anchor_ts = anchor_rec.create_time
+            else:
+                anchor_ts = parse_timestamp(around, self.timezone)
+            win = max(64, (context + 8) * (10 if speaker else 3))
+            seen_pos: set[tuple[str, int]] = set()
+            all_recs: list[RawMessageRecord] = []
+            for shard in entry.shards:
+                for rec in self._read_shard_records(
+                    entry, shard, contacts, before_ts=anchor_ts, limit=win, desc=True
+                ):
+                    key = (rec.shard, rec.rowid)
+                    if key not in seen_pos:
+                        seen_pos.add(key)
+                        all_recs.append(rec)
+                for rec in self._read_shard_records(
+                    entry, shard, contacts, after_ts=anchor_ts, limit=win, desc=False
+                ):
+                    key = (rec.shard, rec.rowid)
+                    if key not in seen_pos:
+                        seen_pos.add(key)
+                        all_recs.append(rec)
+            merged = self._merge_and_dedupe(all_recs)
+            if not merged:
+                return [], warnings
+            if around.startswith("sgmsg_"):
+                anchor_idx: int | None = None
                 for idx, rec in enumerate(merged):
                     if rec.msg_id == around:
                         anchor_idx = idx
@@ -1027,27 +1176,56 @@ class V2Engine:
                         "message_not_found", f"anchor message not found in chat: {around}"
                     )
             else:
-                target_ts = parse_timestamp(around, self.timezone)
-                if not merged:
-                    return [], warnings
                 anchor_idx = min(
-                    range(len(merged)), key=lambda i: abs(merged[i].create_time - target_ts)
+                    range(len(merged)), key=lambda i: abs(merged[i].create_time - anchor_ts)
                 )
             start = max(0, anchor_idx - context)
             end = min(len(merged), anchor_idx + context + 1)
             selected = merged[start:end]
-        else:
             if speaker:
-                merged = self._filter_speaker(merged, speaker)
-            selected = (
-                merged[-bounded_limit:]
-                if (after_ts is None and before_ts is None)
-                else merged[:bounded_limit]
-            )
+                selected = self._filter_speaker(selected, speaker)
             return [self._project_record(r, raw_urls=allow_raw) for r in selected], warnings
 
         if speaker:
-            selected = self._filter_speaker(selected, speaker)
+            scan_limit = max(2500, bounded_limit * 25)
+            desc = after_ts is None
+            all_recs = []
+            for shard in entry.shards:
+                all_recs.extend(
+                    self._read_shard_records(
+                        entry,
+                        shard,
+                        contacts,
+                        after_ts=after_ts,
+                        before_ts=before_ts,
+                        limit=scan_limit,
+                        desc=desc,
+                    )
+                )
+            merged = self._filter_speaker(self._merge_and_dedupe(all_recs), speaker)
+            selected = merged[-bounded_limit:] if after_ts is None else merged[:bounded_limit]
+            return [self._project_record(r, raw_urls=allow_raw) for r in selected], warnings
+
+        per_shard_limit = bounded_limit * 2
+        if after_ts is not None:
+            desc = False
+        else:
+            desc = True
+        all_recs = []
+        for shard in entry.shards:
+            all_recs.extend(
+                self._read_shard_records(
+                    entry,
+                    shard,
+                    contacts,
+                    after_ts=after_ts,
+                    before_ts=before_ts,
+                    limit=per_shard_limit,
+                    desc=desc,
+                )
+            )
+        merged = self._merge_and_dedupe(all_recs)
+        selected = merged[:bounded_limit] if after_ts is not None else merged[-bounded_limit:]
         return [self._project_record(r, raw_urls=allow_raw) for r in selected], warnings
 
     def locate_message_raw(
@@ -1062,8 +1240,24 @@ class V2Engine:
         candidates = (
             [parts[0]] if kind in {"l", "f"} and parts[0] in entry.shards else list(entry.shards)
         )
+        if kind == "s":
+            extra_where = "server_id = ?"
+            extra_params: tuple[Any, ...] = (parts[0],)
+        elif kind == "l":
+            extra_where = "local_id = ? AND create_time = ?"
+            extra_params = (parts[1], parts[2])
+        else:
+            extra_where = "rowid = ? AND create_time = ?"
+            extra_params = (parts[1], parts[2])
         for shard in candidates:
-            for rec in self._read_shard_records(entry, shard, contacts):
+            for rec in self._read_shard_records(
+                entry,
+                shard,
+                contacts,
+                limit=8,
+                extra_where=extra_where,
+                extra_params=extra_params,
+            ):
                 if rec.msg_id == msg_id:
                     return rec, warnings
         raise V2Error("message_not_found", f"message not found: {msg_id}")

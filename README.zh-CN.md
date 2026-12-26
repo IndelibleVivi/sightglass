@@ -10,7 +10,7 @@ Sightglass 是一个采用 macOS native source 与 portable core 的实验性 re
 
 它适合需要查看原始对话、聚焦一个成员、打开消息里的文件，或从已确认的阅读位置继续往下看的 reader。微信数据库与 key 留在 Mac。Local 模式的 admitted state 与 processing 也留在本机；明确配置 Linux core 后，已授权的 Sightglass state 与有界 captured pages/resources 会进入 core。Tool 内容交给连接的客户端，并受该客户端的数据处理规则约束。
 
-> **v2 切片 `V2-M0`–`V2-M2` 已与 v0.4 并存落地（2026-12-26）。** 在 `spec/v2-local-first` 分支上，[Sightglass v2 规格说明](docs/SPEC-V2.md) 定义的 APFS 加密快照 Steward、无密钥 `query.sock` 代理、朴素 `sightglass` CLI、归属/上下文解析与附件 CAS/`--stage-dir` 沙盒投递已落在 `src/sightglass/v2/` 并挂出 `sightglass` 命令入口。后续仍待推进 `V2-M3`（对话簇混合检索）与 `V2-M4`（薄适配器与 v0.4 退役）；下文 `0.1.0.dev1` 实现暂留至切换完成。
+> **v2 切片 `V2-M0`–`V2-M3` 已与 v0.4 并存落地（2026-12-26）。** 在 `spec/v2-local-first` 分支上，[Sightglass v2 规格说明](docs/SPEC-V2.md) 定义的 APFS 加密快照 Steward、无密钥 `query.sock` 代理、朴素 `sightglass` CLI、归属/上下文解析、附件 CAS/`--stage-dir` 沙盒投递以及对话簇混合检索（`sightglass search` / `index`）均已落在 `src/sightglass/v2/` 并挂出 `sightglass` 命令入口。后续仍待推进 `V2-M4`（薄适配器、v0.4 退役与文档/视觉重制）；下文 `0.1.0.dev1` 实现暂留至切换完成。
 
 > **开发预览 · `0.1.0.dev1`。** Native source 支持精确的微信 **4.1.13 / build 269602 / arm64** 和 **4.1.15 / build 270115 / arm64** profiles，需要 operator 自行提供并验证数据库 key。Sightglass 不提取这些 key。4.1.15 尚无经过验证的 sticker 解密 offset，这类本地贴纸明确报告 unavailable，普通消息仍可读取。配置真实账号前，先运行 synthetic 示例。公开与许可状态见 [Current state](docs/current-state.md) 和 [Notices](NOTICE.md)。
 

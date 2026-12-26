@@ -4,30 +4,34 @@ Updated: 2026-12-26. This page owns current source, candidate and publication st
 Installation authorization, account metrics, host details, receipts and operational
 history belong in private operator records outside Git.
 
-## v2 architecture implementation (`V2-M0`–`V2-M2` in `src/sightglass/v2/`)
+## v2 architecture implementation (`V2-M0`–`V2-M3` in `src/sightglass/v2/`)
 
 The v2 target specification in [SPEC-V2.md](SPEC-V2.md) was adopted on
-2026-12-26. On branch `spec/v2-local-first`, tranches `V2-M0`, `V2-M1`, and
-`V2-M2` are implemented in the isolated `src/sightglass/v2/` subpackage (4,002
-lines across 11 modules after formatting) and exposed through the new
+2026-12-26. On branch `spec/v2-local-first`, tranches `V2-M0`–`V2-M3` are
+implemented in the isolated `src/sightglass/v2/` subpackage behind the
 `sightglass` console entrypoint: APFS `cp -c` CoW encrypted snapshot publishing
-with `ATTR_CMNEXT_CLONEID` verification and `RENAME_SWAP`, version-decoupled
-page-1 shard verification, the keyless owner-only `query.sock` Steward broker
-with Mode B direct-snapshot fallback and `SIGTERM` temp cleanup, `v6.r2` direct
+(with in-process Darwin `clonefile` fallback when a security-scoped bookmark
+does not cross `execve`), `ATTR_CMNEXT_CLONEID` verification and `RENAME_SWAP`,
+version-decoupled page-1 shard verification, per-generation catalog caches and
+O(limit) SQL pushdown in `engine.py`, the keyless owner-only `query.sock`
+Steward broker (resilient to refresh failures when a prior snapshot exists) with
+Mode B direct-snapshot fallback and `SIGTERM` temp cleanup, `v6.r2` direct
 `Name2Id` attribution, bounded reply/forwarded `<recordinfo>`/link parsing with
 default URL redaction, caller ACL profiles, private SHA-256 CAS, V2 `.dat` image
 decoding, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK voice
-transcription, and read-only `--stage-dir` sandbox delivery.
+transcription, read-only `--stage-dir` sandbox delivery, and `V2-M3`
+dialogue-window hybrid search (`search.py`: 20-minute gap / 8–15 msg / 2-msg
+overlap slicer, FTS5 CJK 1/2/3-gram + ASCII BM25 index, `float16` vectors with
+Apple Silicon Accelerate SIMD scan and portable fallback, RRF fusion, optional
+cross-encoder reranking, 3-tier privacy gates, and `sightglass search` / `index`).
 
 The existing `0.1.0.dev1` (v0.4) runtime (`sightglassd`, `sightglassctl`,
-`sightglass-mcp`, `sightglass-pair`) remains untouched on disk until `V2-M4`
-cutover. Live `~/.sightglass`, Keychain, and real WeChat containers were not
-read or modified; all v2 evidence is synthetic (`tests/unit/test_v2_core.py` and
-`tests/integration/test_v2_tranches_m0_m2.py`, including runtime-synthesized
-`say` audio and SQLCipher WAL clones). `V2-M3` (dialogue-window hybrid IR) and
-`V2-M4` (thin SSH/MCP adapters, v0.4 retirement, and visual/prose reset) remain
-open; `SPEC-V2.md`'s 2,500–3,500 line target can be tightened during `V2-M4`
-consolidation.
+`sightglass-mcp`, `sightglass-pair`) remains untouched on disk in Git until
+`V2-M4` cutover. All automated repository tests remain synthetic
+(`tests/unit/test_v2_core.py`, `tests/unit/test_v2_search.py`, and
+`tests/integration/test_v2_tranches_m0_m2.py`). Live installation and real
+account cutover records belong strictly outside Git. `V2-M4` (thin SSH/MCP
+adapters, v0.4 retirement, and visual/prose reset) remains next.
 
 ## Source and supported scope
 

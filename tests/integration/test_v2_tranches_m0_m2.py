@@ -513,15 +513,17 @@ class SightglassV2TranchesTests(unittest.TestCase):
         second = pub.refresh()
         self.assertFalse(second["cloned"])
 
-        # Add an unkeyed shard message_2.db -> triggers atomic RENAME_SWAP and key_missing warning,
-        # while version 4.9.99 is reported diagnostically and message_0/1 remain readable!
-        m2_path = self.source_root / "message" / "message_2.db"
+        # Add an unkeyed message shard AND an optional unkeyed message_fts.db.
+        # Version 4.9.99 stays diagnostic; message_fts.db shows in status() without
+        # spamming stderr warnings on ordinary queries; message_2.db warns loudly.
         sqlite = _sqlcipher()
-        m2 = sqlite.connect(m2_path)
-        m2.execute(f'''PRAGMA key = "x'{"77" * 32}'"''')
-        m2.execute("CREATE TABLE stub(x INT)")
-        m2.commit()
-        m2.close()
+        for rel in ("message/message_2.db", "message/message_fts.db"):
+            path = self.source_root / rel
+            db = sqlite.connect(path)
+            db.execute(f'''PRAGMA key = "x'{"77" * 32}'"''')
+            db.execute("CREATE TABLE stub(x INT)")
+            db.commit()
+            db.close()
 
         # Start Steward (Mode A keyless broker).
         svc = StewardService(
@@ -545,8 +547,10 @@ class SightglassV2TranchesTests(unittest.TestCase):
             self.assertEqual(st["wechat_bundle"]["version"], "4.9.99")
             self.assertIn("message/message_0.db", st["verified_shards"])
             self.assertIn("message/message_1.db", st["verified_shards"])
-            self.assertEqual(st["unreadable_shards"][0]["shard"], "message/message_2.db")
-            self.assertEqual(st["unreadable_shards"][0]["reason"], "key_missing")
+            unreadable_names = {item["shard"] for item in st["unreadable_shards"]}
+            self.assertEqual(unreadable_names, {"message/message_2.db", "message/message_fts.db"})
+            warned_names = {item["shard"] for item in warns[0]["shards"]}
+            self.assertEqual(warned_names, {"message/message_2.db"})
             self.assertEqual(warns[0]["warning"], "unreadable_shards")
 
             # Sessions excludes SessionTable UI container lacking Msg_*.
@@ -618,6 +622,26 @@ class SightglassV2TranchesTests(unittest.TestCase):
             self.assertEqual(
                 grp_msgs[1]["forwarded_items"][0]["text"], "转发里看 https://ex.com/doc"
             )
+
+            # V2-M3: keyless index + search (--scope all covers direct + group) + read_around.
+            rc, idx_out, _ = self._run_json(self.client_home, ["index", "--days", "0"])
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(idx_out[0]["total_windows"], 2)
+            rc, srch_out, _ = self._run_json(
+                self.client_home,
+                ["search", "WAL里的新消息", "--days", "0"],
+            )
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(len(srch_out), 1)
+            self.assertEqual(srch_out[0]["kind"], "direct")
+            self.assertEqual(srch_out[0]["retrieval_mode"], "lexical_only")
+            ra = srch_out[0]["read_around"]
+            rc, chained, _ = self._run_json(
+                self.client_home,
+                ["read", ra["chat_id"], "--around", ra["around"], "--context", "2"],
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(any(m["text"] == "WAL里的新消息" for m in chained))
 
             # Restricted caller profile blocks --raw-urls and unauthorized chat.
             rc, _, errs = self._run_json(

@@ -15,6 +15,7 @@ from .config import KeyStore, V2Home, load_v2_config
 from .engine import V2Engine
 from .errors import V2Error, emit_jsonl, emit_stderr_error, emit_stderr_warning
 from .resources import V2ResourceManager
+from .search import V2SearchIndex
 from .steward import StewardService, dispatch_request
 
 
@@ -117,6 +118,7 @@ def _run_mode_b(
         cache_connections=False,
         source_root=source_root,
     )
+    search_index: V2SearchIndex | None = None
     try:
         cfg_helper = config.get("voice_helper_path")
         mgr = V2ResourceManager(
@@ -125,12 +127,28 @@ def _run_mode_b(
             voice_helper_path=Path(str(cfg_helper)) if cfg_helper else None,
             voice_locale=str(config.get("voice_locale") or "en-US"),
         )
+        op = str(request.get("op") or "")
+        if op in {"search", "index"}:
+            can_write = (
+                os.access(home.index_dir, os.W_OK)
+                if home.index_dir.exists()
+                else os.access(home.root, os.W_OK)
+            )
+            if (
+                op == "search"
+                and not can_write
+                and not (home.index_dir / "semantic.sqlite").is_file()
+            ):
+                search_index = V2SearchIndex(home, config=config, ephemeral=True)
+            else:
+                search_index = V2SearchIndex(home, config=config)
         rows, warnings = dispatch_request(
             engine,
             mgr,
             config,
             request,
             broker_online=False,
+            search_index=search_index,
         )
         for warn in warnings:
             extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
@@ -144,6 +162,8 @@ def _run_mode_b(
             emit_jsonl(row, stdout)
         return 0
     finally:
+        if search_index is not None:
+            search_index.close()
         engine.close()
 
 
@@ -199,6 +219,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--view", choices=("meta", "path", "text", "preview"), default="meta")
     p_res.add_argument("--stage-dir", default=None)
 
+    p_search = sub.add_parser(
+        "search", help="Search dialogue windows across direct and group chats"
+    )
+    p_search.add_argument("query", nargs="+")
+    p_search.add_argument("--scope", choices=("all", "groups", "direct"), default="all")
+    p_search.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
+    p_search.add_argument("--days", type=int, default=30)
+    p_search.add_argument("--after", default=None)
+    p_search.add_argument("--before", default=None)
+    p_search.add_argument(
+        "--mode", choices=("auto", "lexical", "hybrid", "semantic"), default="auto"
+    )
+    p_search.add_argument("--rerank", action="store_true")
+    p_search.add_argument("--window", type=int, default=3)
+    p_search.add_argument("--limit", type=int, default=30)
+    p_search.add_argument("--raw-urls", action="store_true")
+    p_search.add_argument("--refresh", action="store_true")
+
+    p_index = sub.add_parser("index", help="Build or update local dialogue-window search index")
+    p_index.add_argument("--days", type=int, default=90)
+    p_index.add_argument("--after", default=None)
+    p_index.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
+    p_index.add_argument("--embed", action="store_true")
+    p_index.add_argument("--rebuild", action="store_true")
+
     p_steward = sub.add_parser(
         "steward", help="Run the resident snapshot Steward and query.sock broker"
     )
@@ -240,6 +285,30 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "index": args.index,
             "view": args.view,
             "stage_dir": args.stage_dir,
+        }
+    elif cmd == "search":
+        chats = [x.strip() for x in args.chats.split(",") if x.strip()] if args.chats else None
+        req_args = {
+            "query": " ".join(args.query),
+            "scope": args.scope,
+            "chats": chats,
+            "days": args.days,
+            "after": args.after,
+            "before": args.before,
+            "mode": args.mode,
+            "rerank": bool(args.rerank),
+            "window": args.window,
+            "limit": args.limit,
+            "raw_urls": bool(args.raw_urls),
+        }
+    elif cmd == "index":
+        chats = [x.strip() for x in args.chats.split(",") if x.strip()] if args.chats else None
+        req_args = {
+            "days": args.days,
+            "after": args.after,
+            "chats": chats,
+            "embed": bool(args.embed),
+            "rebuild": bool(args.rebuild),
         }
     return {"op": cmd, "refresh": refresh, "profile": profile, "args": req_args}
 

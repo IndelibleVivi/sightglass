@@ -225,6 +225,21 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _clonefile_in_process(src: Path, dst: Path) -> None:
+    """Pure APFS CoW syscall fallback when a parent bookmark does not cross execve."""
+    libc = _darwin_libc()
+    fn = libc.clonefile
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    rc = fn(os.fsencode(str(src)), os.fsencode(str(dst)), ctypes.c_uint32(0))
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise V2Error(
+            "snapshot_clone_failed",
+            f"clonefile failed for {src.name}: {os.strerror(err)}",
+        )
+
+
 def _clone_pairs(pairs: list[tuple[Path, Path]]) -> None:
     if not pairs:
         return
@@ -244,6 +259,12 @@ def _clone_pairs(pairs: list[tuple[Path, Path]]) -> None:
     proc = subprocess.run(argv, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[:240]
+        if "Operation not permitted" in detail:
+            for src, dst in pairs:
+                if dst.exists():
+                    dst.unlink()
+                _clonefile_in_process(src, dst)
+            return
         raise V2Error(
             "snapshot_clone_failed",
             f"APFS cp -c failed (exit {proc.returncode}): {detail or 'clone rejected'}",
