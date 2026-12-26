@@ -1,0 +1,767 @@
+"""Private SHA-256 CAS, cold attachment decoding, voice transcription, and sandbox staging."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zlib
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sightglass.contracts.errors import SightglassError
+from sightglass.resources.processors import (
+    MAX_SOURCE_BYTES,
+    decode_text_with_encoding,
+    sniff_mime,
+)
+from sightglass.resources.v2 import V2_MAGIC, decode_wechat_v2_image
+from sightglass.source.macos_wechat.image_index import NativeImageIndex
+from sightglass.source.macos_wechat.media_index import NativeVoiceIndex
+from sightglass.voice.apple import AppleSpeechHelper, probe_helper
+from sightglass.voice.decoder import SilkDecoder
+
+from .config import CallerProfile, V2Home, atomic_write_private
+from .engine import RawMessageRecord, V2Engine
+from .errors import V2Error
+from .parser import ResourceSpec, parse_v2_message
+
+_DEFAULT_VOICE_HELPER = (
+    Path.home()
+    / "Library"
+    / "Application Support"
+    / "Sightglass"
+    / "voice"
+    / "sightglass-transcribe"
+)
+_PREVIEW_MAX_EDGE = 1280
+_TEXT_PREVIEW_CHARS = 2000
+_SAFE_STAGE_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
+
+
+def _safe_stage_name(name: str) -> str:
+    cleaned = _SAFE_STAGE_RE.sub("_", name.replace("/", "_").replace("\\", "_")).strip("._")
+    return cleaned[:100] or "resource.bin"
+
+
+def _ext_for_mime(mime: str, fallback: str | None = None) -> str:
+    mapping = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/gif": "gif",
+        "image/webp": "webp",
+        "image/heic": "heic",
+        "image/tiff": "tiff",
+        "image/bmp": "bmp",
+        "application/pdf": "pdf",
+        "text/plain": "txt",
+        "audio/silk": "silk",
+    }
+    return fallback or mapping.get(mime, "bin")
+
+
+def _read_regular_nofollow(path: Path, max_bytes: int = MAX_SOURCE_BYTES) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise V2Error("resource_unavailable", "resource file missing on disk") from exc
+    except OSError as exc:
+        raise V2Error("resource_blocked", f"cannot open resource file: {exc}") from exc
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+            raise V2Error("resource_blocked", "resource must be a single-link regular file")
+        if meta.st_size > max_bytes:
+            raise V2Error("resource_blocked", "resource exceeds size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise V2Error("resource_blocked", "resource exceeds size limit")
+    return data
+
+
+def _extract_pdf_text_fallback(data: bytes) -> str:
+    """Minimal uncompressed PDF text-stream fallback when pdftotext is absent."""
+    texts: list[str] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
+        chunk = match.group(1)
+        try:
+            chunk = zlib.decompress(chunk)
+        except zlib.error:
+            pass
+        for literal in re.findall(rb"\(([^()]*)\)\s*Tj", chunk):
+            texts.append(literal.decode("latin-1", errors="replace"))
+    return "\n".join(texts).strip()
+
+
+def _month_for(epoch_seconds: int, tz_name: str) -> str:
+    from datetime import UTC, datetime
+
+    return (
+        datetime.fromtimestamp(int(epoch_seconds), UTC)
+        .astimezone(ZoneInfo(tz_name))
+        .strftime("%Y-%m")
+    )
+
+
+class V2ResourceManager:
+    """Content-addressed resource store, cold native decoders, and sandbox staging."""
+
+    def __init__(
+        self,
+        home: V2Home,
+        engine: V2Engine,
+        *,
+        voice_helper_path: Path | None = None,
+        voice_locale: str = "en-US",
+    ) -> None:
+        self.home = home
+        self.engine = engine
+        env_helper = os.environ.get("SIGHTGLASS_VOICE_HELPER")
+        self.voice_helper_path = (
+            voice_helper_path
+            if voice_helper_path is not None
+            else (Path(env_helper) if env_helper else _DEFAULT_VOICE_HELPER)
+        )
+        self.voice_locale = voice_locale
+
+    @property
+    def _account_dir(self) -> Path | None:
+        if self.engine.source_root is None:
+            return None
+        return self.engine.source_root.parent
+
+    def _cas_object_path(self, sha256: str) -> Path:
+        return self.home.cas_dir / "sha256" / sha256[:2] / sha256
+
+    def _cas_binding_path(self, key: str) -> Path:
+        return self.home.cas_dir / "bindings" / f"{key}.json"
+
+    def _cas_transcript_path(self, key: str) -> Path:
+        return self.home.cas_dir / "transcripts" / f"{key}.json"
+
+    def _store_cas(self, data: bytes) -> tuple[str, Path, bool]:
+        digest = hashlib.sha256(data).hexdigest()
+        obj_path = self._cas_object_path(digest)
+        if obj_path.is_file() and not obj_path.is_symlink():
+            if hashlib.sha256(obj_path.read_bytes()).hexdigest() == digest:
+                return digest, obj_path, True
+        obj_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(obj_path.parent, 0o700)
+        atomic_write_private(obj_path, data, 0o600)
+        return digest, obj_path, False
+
+    def _read_binding(self, msg_id: str, index: int) -> dict[str, Any] | None:
+        key = hashlib.sha256(f"{msg_id}:{index}".encode()).hexdigest()
+        path = self._cas_binding_path(key)
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            binding = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        sha = str(binding.get("sha256") or "")
+        obj = self._cas_object_path(sha)
+        if len(sha) == 64 and obj.is_file() and not obj.is_symlink():
+            if hashlib.sha256(obj.read_bytes()).hexdigest() == sha:
+                return binding
+        return None
+
+    def _write_binding(self, msg_id: str, index: int, record: dict[str, Any]) -> None:
+        key = hashlib.sha256(f"{msg_id}:{index}".encode()).hexdigest()
+        atomic_write_private(
+            self._cas_binding_path(key),
+            json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            0o600,
+        )
+
+    def _validate_stage_dir(self, stage_dir: str) -> Path:
+        raw = Path(stage_dir).expanduser()
+        if not raw.is_absolute():
+            raise V2Error("stage_dir_invalid", "--stage-dir must be an absolute path")
+        try:
+            meta = raw.lstat()
+            resolved = raw.resolve(strict=True)
+        except OSError as exc:
+            raise V2Error("stage_dir_invalid", f"stage directory unavailable: {stage_dir}") from exc
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+            raise V2Error("stage_dir_invalid", "--stage-dir must be a real directory")
+        if meta.st_uid != os.geteuid():
+            raise V2Error("stage_dir_invalid", "--stage-dir must be owned by current user")
+        forbidden: list[Path] = [self.home.root.resolve()]
+        if self.engine.source_root is not None:
+            forbidden.append(self.engine.source_root.resolve())
+            forbidden.append(self.engine.source_root.parent.resolve())
+        for root in forbidden:
+            if resolved == root or root in resolved.parents:
+                raise V2Error(
+                    "stage_dir_invalid",
+                    "--stage-dir cannot be inside ~/.sightglass or the WeChat account directory",
+                )
+        return resolved
+
+    def _stage_file(self, src_path: Path, stage_dir: Path, filename: str, sha256: str) -> Path:
+        target = stage_dir / f"{sha256[:12]}_{_safe_stage_name(filename)}"
+        if target.exists() and not target.is_symlink():
+            if hashlib.sha256(target.read_bytes()).hexdigest() == sha256:
+                return target
+        if sys.platform == "darwin":
+            tmp = stage_dir / f".stage.{os.getpid()}.{sha256[:8]}"
+            proc = subprocess.run(
+                ["/bin/cp", "-c", str(src_path), str(tmp)], capture_output=True, check=False
+            )
+            if proc.returncode == 0 and tmp.is_file():
+                os.chmod(tmp, 0o400)
+                os.replace(tmp, target)
+                return target
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        atomic_write_private(target, src_path.read_bytes(), 0o400)
+        return target
+
+    @contextmanager
+    def _open_aux(self, relative: str):
+        with self.engine.open_shard(relative) as conn:
+            yield conn
+
+    def _resolve_file_bytes(self, rec: RawMessageRecord, spec: ResourceSpec) -> tuple[bytes, str]:
+        if self._account_dir is None or not spec.filename:
+            raise V2Error(
+                "resource_unavailable", "file resource unavailable (no source_root or filename)"
+            )
+        month = _month_for(rec.create_time, self.engine.timezone)
+        folder = self._account_dir / "msg" / "file" / month
+        if not folder.is_dir() or folder.is_symlink():
+            raise V2Error("resource_unavailable", f"file store missing for {month}")
+        suffix = Path(spec.filename).suffix
+        stem = spec.filename[: -len(suffix)] if suffix else spec.filename
+        numbered = re.compile(rf"^{re.escape(stem)} \(([1-9]\d*)\){re.escape(suffix)}$")
+        candidates: list[Path] = []
+        for entry in sorted(folder.iterdir()):
+            if entry.name == spec.filename or numbered.fullmatch(entry.name):
+                candidates.append(entry)
+        if not candidates:
+            raise V2Error("resource_unavailable", f"file not found on disk: {spec.filename}")
+        for cand in candidates:
+            data = _read_regular_nofollow(cand)
+            if spec.declared_size is not None and len(data) != spec.declared_size:
+                continue
+            if spec.declared_hash is not None:
+                algo = hashlib.md5 if len(spec.declared_hash) == 32 else hashlib.sha256
+                if algo(data).hexdigest() != spec.declared_hash:
+                    continue
+            return data, spec.filename
+        raise V2Error("resource_blocked", "candidate file failed declared size/hash verification")
+
+    def _decode_image_payload(self, raw: bytes) -> bytes:
+        if not raw.startswith(V2_MAGIC):
+            return raw
+        key = self.engine.keys.image_aes_key
+        if key is None:
+            raise V2Error(
+                "resource_unavailable",
+                "image_aes_key missing for V2 .dat payload",
+                details={"reason": "image_key_missing"},
+            )
+        try:
+            return decode_wechat_v2_image(raw, key, xor_key=self.engine.keys.image_xor_key)
+        except SightglassError as exc:
+            raise V2Error(
+                "resource_decode_failed",
+                f"V2 image decode failed: {exc.code.value}",
+                details=exc.details,
+            ) from exc
+
+    def _resolve_image_bytes(self, rec: RawMessageRecord, spec: ResourceSpec) -> tuple[bytes, str]:
+        if self._account_dir is None:
+            raise V2Error("resource_unavailable", "image resource unavailable (no source_root)")
+        month = _month_for(rec.create_time, self.engine.timezone)
+        aux = set(self.engine.auxiliary_shards())
+        entry = None
+        if {"message/message_resource.db", "hardlink/hardlink.db"} & aux:
+            index = NativeImageIndex(self._open_aux)
+            entry = index.entry_for(
+                conversation_source_id=rec.chat_username,
+                local_id=rec.local_id,
+                month=month,
+                xml_digest=spec.declared_hash,
+            )
+        candidate_paths: list[Path] = []
+        if entry is not None:
+            base_dir = self._account_dir.joinpath(*entry.directory)
+            for ext in ("_h.dat", ".dat", "_t.dat", "_M.dat"):
+                candidate_paths.append(base_dir / f"{entry.stem}{ext}")
+        if spec.declared_hash:
+            chat_md5 = hashlib.md5(rec.chat_username.encode("utf-8")).hexdigest()
+            base_dir = self._account_dir / "msg" / "attach" / chat_md5 / month / "Img"
+            for ext in ("_h.dat", ".dat", "_t.dat"):
+                candidate_paths.append(base_dir / f"{spec.declared_hash}{ext}")
+        if rec.local_id > 0:
+            chat_md5 = hashlib.md5(rec.chat_username.encode("utf-8")).hexdigest()
+            candidate_paths.append(
+                self._account_dir
+                / "cache"
+                / month
+                / "Message"
+                / chat_md5
+                / "Thumb"
+                / f"{rec.local_id}_{rec.create_time}_thumb.jpg"
+            )
+        last_err: V2Error | None = None
+        for path in candidate_paths:
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                raw = _read_regular_nofollow(path)
+                decoded = self._decode_image_payload(raw)
+                mime = sniff_mime(decoded)
+                ext = _ext_for_mime(mime, "img")
+                return decoded, f"image_{rec.local_id or rec.rowid}.{ext}"
+            except V2Error as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        raise V2Error("resource_unavailable", "image payload not found on disk")
+
+    def _resolve_voice_bytes(self, rec: RawMessageRecord) -> tuple[bytes, str]:
+        if self._account_dir is None:
+            raise V2Error("resource_unavailable", "voice source unavailable (no source_root)")
+        media_dbs = tuple(
+            sorted(s for s in self.engine.auxiliary_shards() if s.startswith("message/media_"))
+        )
+        index = NativeVoiceIndex(
+            self._account_dir / "db_storage",
+            databases=media_dbs,
+            open_database=self._open_aux,
+        )
+        resolution = index.resolve(
+            conversation_source_id=rec.chat_username,
+            local_id=rec.local_id,
+            server_id=rec.server_id,
+            create_time=rec.create_time,
+        )
+        if resolution.entry is None:
+            raise V2Error(
+                "resource_unavailable",
+                f"voice payload unavailable ({resolution.availability})",
+                details={"availability": resolution.availability},
+            )
+        try:
+            data = index.read(resolution.entry, max_bytes=4 * 1024 * 1024)
+        except SightglassError as exc:
+            raise V2Error("resource_unavailable", f"voice read failed: {exc.code.value}") from exc
+        return data, f"voice_{rec.local_id or rec.rowid}.silk"
+
+    def _materialize(self, rec: RawMessageRecord, spec: ResourceSpec) -> dict[str, Any]:
+        warm = self._read_binding(rec.msg_id, spec.index)
+        if warm is not None:
+            return {**warm, "cached": True}
+        if spec.kind == "file":
+            data, filename = self._resolve_file_bytes(rec, spec)
+        elif spec.kind == "image":
+            data, filename = self._resolve_image_bytes(rec, spec)
+        elif spec.kind == "voice":
+            data, filename = self._resolve_voice_bytes(rec)
+        else:
+            raise V2Error("resource_unavailable", f"unsupported cold resource kind: {spec.kind}")
+        sha, obj_path, obj_existed = self._store_cas(data)
+        mime = sniff_mime(data)
+        record = {
+            "msg_id": rec.msg_id,
+            "index": spec.index,
+            "kind": spec.kind,
+            "sha256": sha,
+            "mime": mime,
+            "byte_size": len(data),
+            "filename": filename,
+            "cas_path": str(obj_path),
+            "cached": obj_existed,
+        }
+        self._write_binding(
+            rec.msg_id, spec.index, {k: v for k, v in record.items() if k != "cached"}
+        )
+        return record
+
+    def _transcribe_voice(self, silk_bytes: bytes, silk_sha: str) -> dict[str, Any]:
+        recipe_key = hashlib.sha256(
+            f"v2.voice.v1:{silk_sha}:{self.voice_locale}".encode()
+        ).hexdigest()
+        cache_path = self._cas_transcript_path(recipe_key)
+        if cache_path.is_file() and not cache_path.is_symlink():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                return {**cached, "cached": True}
+            except (OSError, ValueError):
+                pass
+        decoder = SilkDecoder()
+        if not decoder.available():
+            raise V2Error("resource_unavailable", "SILK decoder (pysilk) is not installed")
+        readiness = probe_helper(self.voice_helper_path)
+        if readiness.blocked_reason is not None:
+            raise V2Error(
+                "resource_unavailable",
+                f"SpeechAnalyzer helper unavailable: {readiness.blocked_reason}",
+                details={"reason": readiness.blocked_reason},
+            )
+        with tempfile.TemporaryDirectory(prefix="sightglass-v2-voice-") as work:
+            work_dir = Path(work)
+            os.chmod(work_dir, 0o700)
+            silk_path = work_dir / "input.silk"
+            pcm_path = work_dir / "output.pcm"
+            silk_path.write_bytes(silk_bytes)
+            os.chmod(silk_path, 0o600)
+            try:
+                decoded = decoder.decode(silk_path, pcm_path)
+                helper = AppleSpeechHelper(self.voice_helper_path, locale=self.voice_locale)
+                transcript = helper.transcribe_pcm(pcm_path)
+            except SightglassError as exc:
+                raise V2Error(
+                    "resource_decode_failed",
+                    f"voice transcription failed: {exc.details.get('reason') or exc.code.value}",
+                    details=exc.details,
+                ) from exc
+        payload = {
+            "text": transcript.text,
+            "locale": transcript.locale,
+            "duration_ms": decoded.duration_ms,
+            "derived": True,
+            "provenance": transcript.provenance(),
+        }
+        atomic_write_private(
+            cache_path,
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            0o600,
+        )
+        return {**payload, "cached": False}
+
+    def _build_image_preview(self, src_path: Path, sha: str, mime: str) -> tuple[Path, str, str]:
+        preview_key = hashlib.sha256(f"preview:img:{sha}:{_PREVIEW_MAX_EDGE}".encode()).hexdigest()
+        binding = self._cas_binding_path(preview_key)
+        if binding.is_file():
+            try:
+                meta = json.loads(binding.read_text(encoding="utf-8"))
+                p = self._cas_object_path(str(meta["sha256"]))
+                if p.is_file():
+                    return p, str(meta["sha256"]), str(meta["mime"])
+            except (OSError, ValueError, KeyError):
+                pass
+        with tempfile.TemporaryDirectory(prefix="sightglass-v2-prev-") as work:
+            work_dir = Path(work)
+            os.chmod(work_dir, 0o700)
+            if sys.platform == "darwin" and shutil.which("sips"):
+                out_path = work_dir / "preview.png"
+                proc = subprocess.run(
+                    ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(src_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                widths = re.findall(r"pixelWidth:\s*(\d+)", proc.stdout)
+                heights = re.findall(r"pixelHeight:\s*(\d+)", proc.stdout)
+                max_dim = max(int(widths[0]), int(heights[0])) if widths and heights else 0
+                if max_dim and max_dim <= _PREVIEW_MAX_EDGE:
+                    return src_path, sha, mime
+                res = subprocess.run(
+                    [
+                        "sips",
+                        "-s",
+                        "format",
+                        "png",
+                        "-Z",
+                        str(_PREVIEW_MAX_EDGE),
+                        str(src_path),
+                        "--out",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if res.returncode == 0 and out_path.is_file():
+                    p_sha, p_obj, _ = self._store_cas(out_path.read_bytes())
+                    atomic_write_private(
+                        binding,
+                        json.dumps({"sha256": p_sha, "mime": "image/png"}).encode("utf-8"),
+                        0o600,
+                    )
+                    return p_obj, p_sha, "image/png"
+        return src_path, sha, mime
+
+    def _build_pdf_preview(self, src_path: Path, sha: str) -> tuple[Path, str, str]:
+        preview_key = hashlib.sha256(f"preview:pdf:{sha}:{_PREVIEW_MAX_EDGE}".encode()).hexdigest()
+        binding = self._cas_binding_path(preview_key)
+        if binding.is_file():
+            try:
+                meta = json.loads(binding.read_text(encoding="utf-8"))
+                p = self._cas_object_path(str(meta["sha256"]))
+                if p.is_file():
+                    return p, str(meta["sha256"]), "image/png"
+            except (OSError, ValueError, KeyError):
+                pass
+        with tempfile.TemporaryDirectory(prefix="sightglass-v2-pdfprev-") as work:
+            work_dir = Path(work)
+            os.chmod(work_dir, 0o700)
+            out_prefix = work_dir / "page"
+            if shutil.which("pdftoppm"):
+                res = subprocess.run(
+                    [
+                        "pdftoppm",
+                        "-png",
+                        "-f",
+                        "1",
+                        "-l",
+                        "1",
+                        "-scale-to",
+                        str(_PREVIEW_MAX_EDGE),
+                        str(src_path),
+                        str(out_prefix),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                rendered = sorted(work_dir.glob("page*.png"))
+                if res.returncode == 0 and rendered:
+                    p_sha, p_obj, _ = self._store_cas(rendered[0].read_bytes())
+                    atomic_write_private(
+                        binding,
+                        json.dumps({"sha256": p_sha, "mime": "image/png"}).encode("utf-8"),
+                        0o600,
+                    )
+                    return p_obj, p_sha, "image/png"
+            if sys.platform == "darwin" and shutil.which("sips"):
+                out_path = work_dir / "page.png"
+                res = subprocess.run(
+                    [
+                        "sips",
+                        "-s",
+                        "format",
+                        "png",
+                        "-Z",
+                        str(_PREVIEW_MAX_EDGE),
+                        str(src_path),
+                        "--out",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if res.returncode == 0 and out_path.is_file():
+                    p_sha, p_obj, _ = self._store_cas(out_path.read_bytes())
+                    atomic_write_private(
+                        binding,
+                        json.dumps({"sha256": p_sha, "mime": "image/png"}).encode("utf-8"),
+                        0o600,
+                    )
+                    return p_obj, p_sha, "image/png"
+        raise V2Error("resource_unavailable", "no PDF preview renderer available")
+
+    def resource(
+        self,
+        msg_id: str,
+        profile: CallerProfile,
+        *,
+        index: int = 0,
+        view: str = "meta",
+        stage_dir: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if view not in {"meta", "path", "text", "preview"}:
+            raise V2Error("invalid_argument", f"invalid resource view: {view}")
+        if index < 0:
+            raise V2Error("invalid_argument", "resource index must be >= 0")
+        validated_stage = self._validate_stage_dir(stage_dir) if stage_dir else None
+        rec, warnings = self.engine.locate_message_raw(msg_id, profile)
+        parsed = parse_v2_message(
+            chat_username=rec.chat_username,
+            is_group=rec.is_group,
+            sender_id=rec.sender_id,
+            local_type=rec.local_type,
+            raw_content=rec.raw_content,
+            content_type=rec.content_type,
+            raw_urls=False,
+        )
+        matching = [r for r in parsed.resources if r.index == index]
+        if not matching:
+            raise V2Error("resource_not_found", f"resource index {index} not found on {msg_id}")
+        spec = matching[0]
+
+        if view == "meta":
+            warm = self._read_binding(rec.msg_id, spec.index)
+            payload: dict[str, Any] = {
+                "msg_id": rec.msg_id,
+                **spec.as_public_dict(),
+                "view": "meta",
+                "cached": warm is not None,
+            }
+            if warm is not None:
+                payload["sha256"] = warm["sha256"]
+                payload["mime"] = warm["mime"]
+                payload["byte_size"] = warm["byte_size"]
+            return payload, warnings
+
+        mat = self._materialize(rec, spec)
+        cas_path = Path(str(mat["cas_path"]))
+        sha = str(mat["sha256"])
+        mime = str(mat["mime"])
+        filename = str(mat["filename"])
+
+        if view == "path":
+            delivered = (
+                self._stage_file(cas_path, validated_stage, filename, sha)
+                if validated_stage is not None
+                else cas_path
+            )
+            return {
+                "msg_id": rec.msg_id,
+                "index": spec.index,
+                "kind": spec.kind,
+                "view": "path",
+                "sha256": sha,
+                "mime": mime,
+                "byte_size": mat["byte_size"],
+                "cached": mat["cached"],
+                "path": str(delivered),
+            }, warnings
+
+        if view == "text":
+            if spec.kind == "voice":
+                transcript = self._transcribe_voice(cas_path.read_bytes(), sha)
+                out: dict[str, Any] = {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": "voice",
+                    "view": "text",
+                    "derived": True,
+                    "text": transcript["text"],
+                    "locale": transcript["locale"],
+                    "duration_ms": transcript["duration_ms"],
+                    "cached": transcript["cached"],
+                    "provenance": transcript["provenance"],
+                }
+                if validated_stage is not None:
+                    text_bytes = (str(transcript["text"]) + "\n").encode("utf-8")
+                    t_sha, t_obj, _ = self._store_cas(text_bytes)
+                    staged = self._stage_file(
+                        t_obj,
+                        validated_stage,
+                        f"voice_{rec.local_id or rec.rowid}_transcript.txt",
+                        t_sha,
+                    )
+                    out["path"] = str(staged)
+                return out, warnings
+            if mime == "application/pdf":
+                text = ""
+                if shutil.which("pdftotext"):
+                    proc = subprocess.run(
+                        ["pdftotext", "-q", "-enc", "UTF-8", str(cas_path), "-"],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        text = proc.stdout.decode("utf-8", errors="replace").strip()
+                if not text:
+                    text = _extract_pdf_text_fallback(cas_path.read_bytes())
+                return {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": spec.kind,
+                    "view": "text",
+                    "mime": mime,
+                    "sha256": sha,
+                    "cached": mat["cached"],
+                    "text": text,
+                }, warnings
+            if mime.startswith("text/") or mime in {"application/json", "application/xml"}:
+                try:
+                    text, encoding = decode_text_with_encoding(cas_path.read_bytes())
+                except SightglassError as exc:
+                    raise V2Error("resource_decode_failed", "text decode failed") from exc
+                return {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": spec.kind,
+                    "view": "text",
+                    "mime": mime,
+                    "encoding": encoding,
+                    "sha256": sha,
+                    "cached": mat["cached"],
+                    "text": text,
+                }, warnings
+            raise V2Error("resource_view_unsupported", f"text view unsupported for mime {mime}")
+
+        # view == "preview"
+        if mime.startswith("image/"):
+            p_path, p_sha, p_mime = self._build_image_preview(cas_path, sha, mime)
+            p_name = f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'png')}"
+            delivered = (
+                self._stage_file(p_path, validated_stage, p_name, p_sha)
+                if validated_stage is not None
+                else p_path
+            )
+            return {
+                "msg_id": rec.msg_id,
+                "index": spec.index,
+                "kind": spec.kind,
+                "view": "preview",
+                "sha256": p_sha,
+                "mime": p_mime,
+                "cached": mat["cached"],
+                "path": str(delivered),
+            }, warnings
+        if mime == "application/pdf":
+            p_path, p_sha, p_mime = self._build_pdf_preview(cas_path, sha)
+            p_name = f"preview_{Path(filename).stem}.png"
+            delivered = (
+                self._stage_file(p_path, validated_stage, p_name, p_sha)
+                if validated_stage is not None
+                else p_path
+            )
+            return {
+                "msg_id": rec.msg_id,
+                "index": spec.index,
+                "kind": spec.kind,
+                "view": "preview",
+                "sha256": p_sha,
+                "mime": p_mime,
+                "cached": mat["cached"],
+                "path": str(delivered),
+            }, warnings
+        if mime.startswith("text/") or spec.kind == "voice":
+            if spec.kind == "voice":
+                transcript = self._transcribe_voice(cas_path.read_bytes(), sha)
+                full_text = str(transcript["text"])
+            else:
+                try:
+                    full_text, _ = decode_text_with_encoding(cas_path.read_bytes())
+                except SightglassError as exc:
+                    raise V2Error("resource_decode_failed", "text decode failed") from exc
+            return {
+                "msg_id": rec.msg_id,
+                "index": spec.index,
+                "kind": spec.kind,
+                "view": "preview",
+                "mime": "text/plain",
+                "sha256": sha,
+                "cached": mat["cached"],
+                "text": full_text[:_TEXT_PREVIEW_CHARS],
+                "truncated": len(full_text) > _TEXT_PREVIEW_CHARS,
+            }, warnings
+        raise V2Error("resource_view_unsupported", f"preview view unsupported for mime {mime}")

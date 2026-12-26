@@ -38,6 +38,7 @@ Documentation = "https://github.com/IndelibleVivi/sightglass#readme"
 Issues = "https://github.com/IndelibleVivi/sightglass/issues"
 
 [project.scripts]
+sightglass = "sightglass.v2.cli:main"
 sightglassd = "sightglass.runtime.daemon:main"
 sightglass-mcp = "sightglass.mcp.server:main"
 sightglassctl = "sightglass.cli:main"

@@ -27,7 +27,7 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-ENTRYPOINTS = {"sightglassctl", "sightglassd", "sightglass-mcp", "sightglass-pair"}
+ENTRYPOINTS = {"sightglass", "sightglassctl", "sightglassd", "sightglass-mcp", "sightglass-pair"}
 RUNTIME_EXTRAS = ("macos-wechat", "voice")
 SOURCE_ACCESS_HELPER_ASSETS = {
     "Info.plist",
@@ -49,7 +49,7 @@ def validate_wheel(wheel: Path, repository: Path) -> dict:
     project = tomllib.loads((repository / "pyproject.toml").read_text())["project"]
     scripts = project["scripts"]
     if set(scripts) != ENTRYPOINTS:
-        raise RuntimeError("the four supported console entrypoints changed")
+        raise RuntimeError("the supported console entrypoints changed")
     source = repository / "src"
     expected = {path.relative_to(source).as_posix(): path.read_bytes()
                 for path in (source / "sightglass").rglob("*.py")}

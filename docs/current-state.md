@@ -4,16 +4,30 @@ Updated: 2026-12-26. This page owns current source, candidate and publication st
 Installation authorization, account metrics, host details, receipts and operational
 history belong in private operator records outside Git.
 
-## v2 architecture re-spec: adopted (design baseline)
+## v2 architecture implementation (`V2-M0`–`V2-M2` in `src/sightglass/v2/`)
 
 The v2 target specification in [SPEC-V2.md](SPEC-V2.md) was adopted on
-2026-12-26 as the redesign baseline. It replaces the dual-machine `window.db` /
-`EdgeSpool` / 13-tool cursor-ACK / Cloudflare Vectorize model with a single-Mac
-APFS CoW encrypted snapshot steward, a keyless local `query.sock` broker for
-sandboxed task runners, a plain stateless `sightglass` CLI, local dialogue-window
-hybrid retrieval with optional reranking, and a thin tailnet/MCP adapter layer.
-No `src/` or `swift/` code has switched yet; `0.1.0.dev1` (v0.4) remains the
-codebase on disk until tranches `V2-M0`–`V2-M4` land.
+2026-12-26. On branch `spec/v2-local-first`, tranches `V2-M0`, `V2-M1`, and
+`V2-M2` are implemented in the isolated `src/sightglass/v2/` subpackage (4,002
+lines across 11 modules after formatting) and exposed through the new
+`sightglass` console entrypoint: APFS `cp -c` CoW encrypted snapshot publishing
+with `ATTR_CMNEXT_CLONEID` verification and `RENAME_SWAP`, version-decoupled
+page-1 shard verification, the keyless owner-only `query.sock` Steward broker
+with Mode B direct-snapshot fallback and `SIGTERM` temp cleanup, `v6.r2` direct
+`Name2Id` attribution, bounded reply/forwarded `<recordinfo>`/link parsing with
+default URL redaction, caller ACL profiles, private SHA-256 CAS, V2 `.dat` image
+decoding, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK voice
+transcription, and read-only `--stage-dir` sandbox delivery.
+
+The existing `0.1.0.dev1` (v0.4) runtime (`sightglassd`, `sightglassctl`,
+`sightglass-mcp`, `sightglass-pair`) remains untouched on disk until `V2-M4`
+cutover. Live `~/.sightglass`, Keychain, and real WeChat containers were not
+read or modified; all v2 evidence is synthetic (`tests/unit/test_v2_core.py` and
+`tests/integration/test_v2_tranches_m0_m2.py`, including runtime-synthesized
+`say` audio and SQLCipher WAL clones). `V2-M3` (dialogue-window hybrid IR) and
+`V2-M4` (thin SSH/MCP adapters, v0.4 retirement, and visual/prose reset) remain
+open; `SPEC-V2.md`'s 2,500–3,500 line target can be tightened during `V2-M4`
+consolidation.
 
 ## Source and supported scope
 

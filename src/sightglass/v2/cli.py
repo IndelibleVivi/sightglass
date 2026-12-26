@@ -1,0 +1,289 @@
+"""Plain stateless JSONL CLI (`sightglass`) with Mode A broker and Mode B fallback."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from . import V2_VERSION
+from .config import KeyStore, V2Home, load_v2_config
+from .engine import V2Engine
+from .errors import V2Error, emit_jsonl, emit_stderr_error, emit_stderr_warning
+from .resources import V2ResourceManager
+from .steward import StewardService, dispatch_request
+
+
+def _try_broker(
+    home: V2Home,
+    request: dict[str, Any],
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int | None:
+    """Return exit code if Steward query.sock handled the call, or None if offline."""
+    sock_path = home.socket_path
+    if not sock_path.exists():
+        return None
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(60.0)
+        client.connect(str(sock_path))
+    except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
+        client.close()
+        return None
+    try:
+        payload = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        client.sendall(payload)
+        stream = client.makefile("r", encoding="utf-8", newline="\n")
+        try:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                frame = json.loads(line)
+                ftype = frame.get("type")
+                if ftype == "row":
+                    emit_jsonl(frame["data"], stdout)
+                elif ftype == "warning":
+                    extra = {
+                        k: v for k, v in frame.items() if k not in {"type", "warning", "message"}
+                    }
+                    emit_stderr_warning(
+                        str(frame.get("warning") or "warning"),
+                        str(frame.get("message") or ""),
+                        stream=stderr,
+                        **extra,
+                    )
+                elif ftype == "error":
+                    emit_stderr_error(
+                        V2Error(
+                            str(frame.get("code") or "error"),
+                            str(frame.get("message") or "request failed"),
+                            exit_code=int(frame.get("exit_code") or 1),
+                            details=frame.get("details")
+                            if isinstance(frame.get("details"), dict)
+                            else None,
+                        ),
+                        stderr,
+                    )
+                    return int(frame.get("exit_code") or 1)
+                elif ftype == "ok":
+                    return 0
+        finally:
+            stream.close()
+        emit_stderr_error(
+            V2Error("steward_unavailable", "Steward connection closed unexpectedly", exit_code=2),
+            stderr,
+        )
+        return 2
+    except OSError as exc:
+        emit_stderr_error(
+            V2Error("steward_unavailable", f"Steward IPC error: {exc}", exit_code=2),
+            stderr,
+        )
+        return 2
+    finally:
+        client.close()
+
+
+def _run_mode_b(
+    home: V2Home,
+    request: dict[str, Any],
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int:
+    if not os.access(home.manifest_path, os.R_OK) or not os.access(home.keys_path, os.R_OK):
+        raise V2Error(
+            "steward_unavailable",
+            "Steward query.sock is offline and direct snapshot keys are unavailable",
+            exit_code=2,
+        )
+    config = load_v2_config(home)
+    keys = KeyStore.load(home.keys_path, home=home, config=config)
+    source_root = Path(str(config["source_root"])) if config.get("source_root") else None
+    engine = V2Engine(
+        home,
+        keys,
+        timezone=str(config.get("timezone") or "Asia/Shanghai"),
+        self_wxid=config.get("self_wxid") if isinstance(config.get("self_wxid"), str) else None,
+        cache_connections=False,
+        source_root=source_root,
+    )
+    try:
+        cfg_helper = config.get("voice_helper_path")
+        mgr = V2ResourceManager(
+            home,
+            engine,
+            voice_helper_path=Path(str(cfg_helper)) if cfg_helper else None,
+            voice_locale=str(config.get("voice_locale") or "en-US"),
+        )
+        rows, warnings = dispatch_request(
+            engine,
+            mgr,
+            config,
+            request,
+            broker_online=False,
+        )
+        for warn in warnings:
+            extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
+            emit_stderr_warning(
+                str(warn.get("warning") or "warning"),
+                str(warn.get("message") or ""),
+                stream=stderr,
+                **extra,
+            )
+        for row in rows:
+            emit_jsonl(row, stdout)
+        return 0
+    finally:
+        engine.close()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sightglass",
+        description="Sightglass v2 stateless local-first WeChat reader CLI",
+    )
+    parser.add_argument(
+        "--home", help="Sightglass home directory (default: $SIGHTGLASS_HOME or ~/.sightglass)"
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Named caller profile (default: $SIGHTGLASS_PROFILE or owner)",
+    )
+    parser.add_argument("--version", action="version", version=f"sightglass {V2_VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser(
+        "status", help="Report snapshot, shard, broker, CAS, and index status"
+    )
+    p_status.add_argument("--diagnostic", action="store_true")
+
+    p_sessions = sub.add_parser("sessions", help="List recent direct and group conversations")
+    p_sessions.add_argument("--limit", type=int, default=20)
+    p_sessions.add_argument("--kind", choices=("all", "direct", "group"), default="all")
+    p_sessions.add_argument("--refresh", action="store_true")
+
+    p_contacts = sub.add_parser("contacts", help="Search contacts without merging homonyms")
+    p_contacts.add_argument("--query", default=None)
+
+    p_groups = sub.add_parser("groups", help="Search group chats")
+    p_groups.add_argument("--query", default=None)
+
+    p_read = sub.add_parser("read", help="Read messages chronologically from one conversation")
+    p_read.add_argument("chat")
+    p_read.add_argument("--limit", type=int, default=100)
+    p_read.add_argument("--hours", type=float, default=None)
+    p_read.add_argument("--around", default=None)
+    p_read.add_argument("--after", default=None)
+    p_read.add_argument("--before", default=None)
+    p_read.add_argument("--context", type=int, default=20)
+    p_read.add_argument("--speaker", default=None)
+    p_read.add_argument("--raw-urls", action="store_true")
+    p_read.add_argument("--refresh", action="store_true")
+
+    p_res = sub.add_parser(
+        "resource", help="Resolve, decode, transcribe, or stage a message attachment"
+    )
+    p_res.add_argument("msg_id")
+    p_res.add_argument("--index", type=int, default=0)
+    p_res.add_argument("--view", choices=("meta", "path", "text", "preview"), default="meta")
+    p_res.add_argument("--stage-dir", default=None)
+
+    p_steward = sub.add_parser(
+        "steward", help="Run the resident snapshot Steward and query.sock broker"
+    )
+    p_steward.add_argument("--source-root", default=None)
+    p_steward.add_argument("--keys-file", default=None)
+    p_steward.add_argument("--interval", type=int, default=300)
+    p_steward.add_argument("--once", action="store_true")
+    return parser
+
+
+def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    profile = args.profile or os.environ.get("SIGHTGLASS_PROFILE") or None
+    cmd = args.command
+    req_args: dict[str, Any] = {}
+    refresh = bool(getattr(args, "refresh", False))
+    if cmd == "status":
+        req_args = {"diagnostic": bool(args.diagnostic)}
+    elif cmd == "sessions":
+        req_args = {"limit": args.limit, "kind": args.kind}
+    elif cmd == "contacts":
+        req_args = {"query": args.query}
+    elif cmd == "groups":
+        req_args = {"query": args.query}
+    elif cmd == "read":
+        req_args = {
+            "chat": args.chat,
+            "limit": args.limit,
+            "hours": args.hours,
+            "around": args.around,
+            "after": args.after,
+            "before": args.before,
+            "context": args.context,
+            "speaker": args.speaker,
+            "raw_urls": bool(args.raw_urls),
+        }
+    elif cmd == "resource":
+        req_args = {
+            "msg_id": args.msg_id,
+            "index": args.index,
+            "view": args.view,
+            "stage_dir": args.stage_dir,
+        }
+    return {"op": cmd, "refresh": refresh, "profile": profile, "args": req_args}
+
+
+def run_cli(
+    argv: list[str] | None = None,
+    *,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    home = V2Home.resolve(args.home)
+    try:
+        if args.command == "steward":
+            svc = StewardService(
+                home,
+                source_root=Path(args.source_root) if args.source_root else None,
+                keys_file=Path(args.keys_file) if args.keys_file else None,
+                interval_seconds=args.interval,
+            )
+            if args.once:
+                result = svc.refresh_snapshot()
+                svc.engine.close()
+                if result is not None:
+                    emit_jsonl(result, out)
+                return 0
+            svc.serve_forever()
+            return 0
+        request = _request_from_args(args)
+        broker_rc = _try_broker(home, request, stdout=out, stderr=err)
+        if broker_rc is not None:
+            return broker_rc
+        return _run_mode_b(home, request, stdout=out, stderr=err)
+    except V2Error as exc:
+        emit_stderr_error(exc, err)
+        return exc.exit_code
+
+
+def main(argv: list[str] | None = None) -> None:
+    raise SystemExit(run_cli(argv))
+
+
+if __name__ == "__main__":
+    main()
