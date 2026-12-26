@@ -440,6 +440,26 @@ class KeylessBrokerTests(unittest.TestCase):
                 finally:
                     svc.stop()
 
+    def test_sandbox_af_unix_eperm_reports_socket_connect_blocked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-eperm-") as tmp:
+            empty_home = Path(tmp) / "empty-home"
+            empty_home.mkdir(mode=0o700)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch(
+                "sightglass.v2.cli.socket.socket.connect",
+                side_effect=PermissionError(1, "Operation not permitted"),
+            ):
+                rc = run_cli(
+                    ["--home", str(empty_home), "status"],
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            payload = json.loads(stderr.getvalue())
+            self.assertEqual(payload["error"], "steward_unavailable")
+            self.assertEqual(payload["details"], {"reason": "socket_connect_blocked"})
+
 
 if __name__ == "__main__":
     unittest.main()

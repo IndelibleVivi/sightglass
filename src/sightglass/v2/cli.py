@@ -27,6 +27,7 @@ def _try_broker(
     stderr: TextIO | None = None,
     rows_out: list[dict[str, Any]] | None = None,
     warnings_out: list[dict[str, Any]] | None = None,
+    connect_errors_out: list[str] | None = None,
 ) -> int | None:
     """Return exit code if Steward query.sock handled the call, or None if offline."""
     candidates: list[Path] = [home.socket_path]
@@ -44,7 +45,11 @@ def _try_broker(
             sock.connect(str(sock_path))
             client = sock
             break
-        except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
+        except PermissionError:
+            sock.close()
+            if connect_errors_out is not None:
+                connect_errors_out.append("permission_denied")
+        except (FileNotFoundError, ConnectionRefusedError, OSError):
             sock.close()
     if client is None:
         return None
@@ -123,8 +128,19 @@ def _try_broker(
 def _execute_mode_b(
     home: V2Home,
     request: dict[str, Any],
+    *,
+    socket_blocked: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not os.access(home.manifest_path, os.R_OK) or not os.access(home.keys_path, os.R_OK):
+        if socket_blocked:
+            raise V2Error(
+                "steward_unavailable",
+                "Steward query.sock connect was blocked by sandbox permissions "
+                "(macOS Seatbelt requires network-outbound for AF_UNIX sockets) "
+                "and direct snapshot keys are unavailable",
+                exit_code=2,
+                details={"reason": "socket_connect_blocked"},
+            )
         raise V2Error(
             "steward_unavailable",
             "Steward query.sock is offline and direct snapshot keys are unavailable",
@@ -186,10 +202,17 @@ def execute_request(
     """Execute one read-only v2 request via Mode A broker or Mode B fallback."""
     rows: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
-    broker_rc = _try_broker(home, request, rows_out=rows, warnings_out=warnings)
+    connect_errors: list[str] = []
+    broker_rc = _try_broker(
+        home,
+        request,
+        rows_out=rows,
+        warnings_out=warnings,
+        connect_errors_out=connect_errors,
+    )
     if broker_rc is not None:
         return rows, warnings
-    return _execute_mode_b(home, request)
+    return _execute_mode_b(home, request, socket_blocked="permission_denied" in connect_errors)
 
 
 def _run_mode_b(
@@ -198,8 +221,9 @@ def _run_mode_b(
     *,
     stdout: TextIO,
     stderr: TextIO,
+    socket_blocked: bool = False,
 ) -> int:
-    rows, warnings = _execute_mode_b(home, request)
+    rows, warnings = _execute_mode_b(home, request, socket_blocked=socket_blocked)
     for warn in warnings:
         extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
         emit_stderr_warning(
@@ -389,10 +413,23 @@ def run_cli(
             svc.serve_forever()
             return 0
         request = _request_from_args(args)
-        broker_rc = _try_broker(home, request, stdout=out, stderr=err)
+        connect_errors: list[str] = []
+        broker_rc = _try_broker(
+            home,
+            request,
+            stdout=out,
+            stderr=err,
+            connect_errors_out=connect_errors,
+        )
         if broker_rc is not None:
             return broker_rc
-        return _run_mode_b(home, request, stdout=out, stderr=err)
+        return _run_mode_b(
+            home,
+            request,
+            stdout=out,
+            stderr=err,
+            socket_blocked="permission_denied" in connect_errors,
+        )
     except V2Error as exc:
         emit_stderr_error(exc, err)
         return exc.exit_code
