@@ -9,6 +9,7 @@ an empty cwd. It never loads an operator config or a real source. A JSON receipt
 identifies the exact artifact and observed interpreter/platform; it is not an
 installation, activation, native-account or real-recognizer acceptance receipt.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -27,7 +28,14 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-ENTRYPOINTS = {"sightglass", "sightglassctl", "sightglassd", "sightglass-mcp", "sightglass-pair"}
+ENTRYPOINTS = {"sightglass", "sightglass-ssh-readonly", "sightglass-mcp"}
+EXPECTED_MCP_TOOLS = {
+    "wechat_status",
+    "wechat_sessions",
+    "wechat_read",
+    "wechat_search",
+    "wechat_resource",
+}
 RUNTIME_EXTRAS = ("macos-wechat", "voice")
 SOURCE_ACCESS_HELPER_ASSETS = {
     "Info.plist",
@@ -37,9 +45,12 @@ SOURCE_ACCESS_HELPER_ASSETS = {
 
 
 def clean_environment() -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items()
-           if key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"}
-           and not key.startswith("SIGHTGLASS_")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"}
+        and not key.startswith("SIGHTGLASS_")
+    }
     env.update(PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1")
     return env
 
@@ -51,8 +62,10 @@ def validate_wheel(wheel: Path, repository: Path) -> dict:
     if set(scripts) != ENTRYPOINTS:
         raise RuntimeError("the supported console entrypoints changed")
     source = repository / "src"
-    expected = {path.relative_to(source).as_posix(): path.read_bytes()
-                for path in (source / "sightglass").rglob("*.py")}
+    expected = {
+        path.relative_to(source).as_posix(): path.read_bytes()
+        for path in (source / "sightglass").rglob("*.py")
+    }
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
         if len(names) != len(set(names)):
@@ -69,14 +82,19 @@ def validate_wheel(wheel: Path, repository: Path) -> dict:
         if any(not name.startswith(("sightglass/", info)) for name in names):
             raise RuntimeError("wheel contains unexpected payload outside its distribution")
         metadata = BytesParser().parsebytes(archive.read(info + "METADATA"))
-        if (metadata["Name"] != project["name"] or metadata["Version"] != project["version"]
-                or metadata["License-Expression"] != project["license"]):
+        if (
+            metadata["Name"] != project["name"]
+            or metadata["Version"] != project["version"]
+            or metadata["License-Expression"] != project["license"]
+        ):
             raise RuntimeError("wheel metadata differs from project contract")
         licenses = project["license-files"]
         if set(metadata.get_all("License-File", [])) != set(licenses):
             raise RuntimeError("wheel license declarations differ from project contract")
-        allowed_metadata = {info + name for name in
-                            ("METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt")}
+        allowed_metadata = {
+            info + name
+            for name in ("METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt")
+        }
         allowed_metadata.update(info + "licenses/" + relative for relative in licenses)
         if set(names) - package_names - allowed_metadata:
             raise RuntimeError("wheel contains undeclared distribution payload")
@@ -87,10 +105,15 @@ def validate_wheel(wheel: Path, repository: Path) -> dict:
         declared.read_string(archive.read(info + "entry_points.txt").decode())
         if dict(declared["console_scripts"]) != scripts:
             raise RuntimeError("wheel console entrypoints differ from project contract")
-    return {"name": project["name"], "version": project["version"],
-            "wheel": wheel.name, "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-            "package_source_files": len(expected), "license_files": licenses,
-            "entrypoints": scripts}
+    return {
+        "name": project["name"],
+        "version": project["version"],
+        "wheel": wheel.name,
+        "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        "package_source_files": len(expected),
+        "license_files": licenses,
+        "entrypoints": scripts,
+    }
 
 
 def validate_sdist(repository: Path, sdist: Path | None = None) -> dict:
@@ -124,7 +147,6 @@ def validate_sdist(repository: Path, sdist: Path | None = None) -> dict:
         "sdist_sha256": hashlib.sha256(archives[0].read_bytes()).hexdigest(),
         "source_access_assets": sorted(expected),
     }
-
 
 
 def installed_probe(root: Path) -> None:
@@ -168,51 +190,77 @@ def installed_probe(root: Path) -> None:
     env = clean_environment()
     # These help paths parse the real installed wrappers without loading config.
     for name in sorted(ENTRYPOINTS - {"sightglass-mcp"}):
-        result = subprocess.run([str(bin_dir / name), "--help"], env=env,
-                                capture_output=True, text=True, timeout=20, check=True)
+        result = subprocess.run(
+            [str(bin_dir / name), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
         if "usage:" not in result.stdout:
             raise RuntimeError("installed entrypoint help did not execute")
 
     async def mcp_probe():
         # Initialize the real stdio executable and list tools; no tool calls or IPC.
-        parameters = StdioServerParameters(command=str(bin_dir / "sightglass-mcp"),
-                                           env=env, cwd=str(Path.cwd()))
+        parameters = StdioServerParameters(
+            command=str(bin_dir / "sightglass-mcp"), env=env, cwd=str(Path.cwd())
+        )
         with anyio.fail_after(30):
             async with stdio_client(parameters) as streams:
                 async with ClientSession(*streams) as session:
                     await session.initialize()
                     tools = await session.list_tools()
                     names = {tool.name for tool in tools.tools}
-                    from sightglass.mcp.tools import ReaderTools
-                    expected = {name for name in vars(ReaderTools) if name.startswith("wechat_")}
-                    if names != expected:
-                        raise RuntimeError("installed MCP tool catalog is incomplete")
+                    if names != EXPECTED_MCP_TOOLS:
+                        raise RuntimeError(f"installed MCP tool catalog mismatch: {sorted(names)}")
                     return len(names)
 
     tool_count = anyio.run(mcp_probe)
     # Copy the canonical generated example beside this probe; isolated mode keeps
     # its directory off sys.path, so its imports can only use the installed wheel.
-    smoke = subprocess.run([sys.executable, "-I", str(root / "synthetic_read.py")],
-                           env=env, capture_output=True, text=True, timeout=60, check=True)
+    smoke = subprocess.run(
+        [sys.executable, "-I", str(root / "synthetic_read.py")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
     observed = json.loads(smoke.stdout)
-    if observed["returned_messages"] != 3 or observed["source_page_complete"] is not True:
-        raise RuntimeError("installed generated read smoke failed")
-    if (observed["inbox_schema"] != "sightglass.inbox-page.v2"
-            or observed["recent_conversations"] != 2
-            or observed["contacts_without_cached_bodies"] != 2):
-        raise RuntimeError("installed generated daily recents smoke failed")
+    if (
+        observed.get("schema") != "sightglass.v2.synthetic-smoke.v1"
+        or observed.get("sessions") != 2
+        or observed.get("search_hits") != 1
+        or observed.get("retrieval_mode") != "hybrid"
+        or observed.get("decoded_image_mime") != "image/png"
+    ):
+        raise RuntimeError(f"installed generated read smoke failed: {observed}")
     for name, module in tuple(sys.modules.items()):
         if name == "sightglass" or name.startswith("sightglass."):
             if module.__file__ is None or not Path(module.__file__).resolve().is_relative_to(
-                    purelib / "sightglass"):
+                purelib / "sightglass"
+            ):
                 raise RuntimeError("package import escaped installed site-packages")
-    print(json.dumps({"python": sys.version.split()[0], "platform": sys.platform,
-                      "imports": origins, "editable": False, "dev_tools_installed": False,
-                      "mcp_tools": tool_count, "synthetic_read": observed}, sort_keys=True))
+    print(
+        json.dumps(
+            {
+                "python": sys.version.split()[0],
+                "platform": sys.platform,
+                "imports": origins,
+                "editable": False,
+                "dev_tools_installed": False,
+                "mcp_tools": tool_count,
+                "synthetic_read": observed,
+            },
+            sort_keys=True,
+        )
+    )
 
 
-def check(wheel: Path, repository: Path, python: str, sdist: Path | None = None,
-          *, offline: bool = False) -> dict:
+def check(
+    wheel: Path, repository: Path, python: str, sdist: Path | None = None, *, offline: bool = False
+) -> dict:
     identity = validate_wheel(wheel, repository)
     identity.update(validate_sdist(repository, sdist))
     uv = shutil.which("uv")
@@ -225,27 +273,78 @@ def check(wheel: Path, repository: Path, python: str, sdist: Path | None = None,
         empty = root / "empty"
         empty.mkdir()
         requirements = root / "requirements.txt"
-        subprocess.run([*uv_command, "export", "--frozen", "--no-dev", "--no-default-groups",
-                        "--extra", RUNTIME_EXTRAS[0], "--extra", RUNTIME_EXTRAS[1],
-                        "--no-emit-project", "--output-file", str(requirements)],
-                       cwd=repository, env=env, capture_output=True, text=True, check=True)
+        subprocess.run(
+            [
+                *uv_command,
+                "export",
+                "--frozen",
+                "--no-dev",
+                "--no-default-groups",
+                "--extra",
+                RUNTIME_EXTRAS[0],
+                "--extra",
+                RUNTIME_EXTRAS[1],
+                "--no-emit-project",
+                "--output-file",
+                str(requirements),
+            ],
+            cwd=repository,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         runtime = root / "runtime"
-        subprocess.run([*uv_command, "venv", "--python", python, str(runtime)], cwd=empty,
-                       env=env, capture_output=True, text=True, check=True)
+        subprocess.run(
+            [*uv_command, "venv", "--python", python, str(runtime)],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         interpreter = runtime / "bin" / "python"
-        subprocess.run([*uv_command, "pip", "sync", "--python", str(interpreter),
-                        "--require-hashes", str(requirements)], cwd=empty, env=env,
-                       capture_output=True, text=True, check=True)
-        subprocess.run([*uv_command, "pip", "install", "--python", str(interpreter), "--no-deps",
-                        str(wheel)], cwd=empty, env=env, capture_output=True, text=True, check=True)
+        subprocess.run(
+            [
+                *uv_command,
+                "pip",
+                "sync",
+                "--python",
+                str(interpreter),
+                "--require-hashes",
+                str(requirements),
+            ],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            [*uv_command, "pip", "install", "--python", str(interpreter), "--no-deps", str(wheel)],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         shutil.copyfile(__file__, root / "probe.py")
         shutil.copyfile(repository / "examples" / "synthetic_read.py", root / "synthetic_read.py")
-        result = subprocess.run([str(interpreter), "-I", str(root / "probe.py"), "--probe",
-                                 str(root)], cwd=empty, env=env, capture_output=True,
-                                text=True, timeout=120, check=True)
-        return {**identity, "runtime_extras": list(RUNTIME_EXTRAS),
-                "frozen_requirements_sha256": hashlib.sha256(requirements.read_bytes()).hexdigest(),
-                "installed": json.loads(result.stdout)}
+        result = subprocess.run(
+            [str(interpreter), "-I", str(root / "probe.py"), "--probe", str(root)],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        return {
+            **identity,
+            "runtime_extras": list(RUNTIME_EXTRAS),
+            "frozen_requirements_sha256": hashlib.sha256(requirements.read_bytes()).hexdigest(),
+            "installed": json.loads(result.stdout),
+        }
 
 
 def main() -> None:
@@ -264,13 +363,22 @@ def main() -> None:
     if len(wheels) != 1:
         parser.error("select exactly one built wheel with --wheel (or a clean dist/)")
     try:
-        print(json.dumps(check(
-            wheels[0].resolve(), repository, args.python,
-            args.sdist.resolve() if args.sdist is not None else None, offline=args.offline,
-        ), indent=2))
+        print(
+            json.dumps(
+                check(
+                    wheels[0].resolve(),
+                    repository,
+                    args.python,
+                    args.sdist.resolve() if args.sdist is not None else None,
+                    offline=args.offline,
+                ),
+                indent=2,
+            )
+        )
     except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"installed-wheel command failed: {error.cmd}\n"
-                           f"{error.stdout}\n{error.stderr}") from error
+        raise RuntimeError(
+            f"installed-wheel command failed: {error.cmd}\n{error.stdout}\n{error.stderr}"
+        ) from error
 
 
 if __name__ == "__main__":

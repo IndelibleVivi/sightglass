@@ -96,7 +96,9 @@ def _database_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
 
 
 def _page1_identity(
-    source_root: Path, relative: str, key: str,
+    source_root: Path,
+    relative: str,
+    key: str,
 ) -> tuple[int, int, int, int, int] | None:
     path = source_root / relative
     try:

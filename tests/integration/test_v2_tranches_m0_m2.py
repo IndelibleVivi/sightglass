@@ -22,18 +22,18 @@ from typing import Any
 
 import zstandard
 
-from sightglass.source.synthetic import (
-    SYNTHETIC_IMAGE_KEY,
-    _pdf_bytes,
-    _png_bytes,
-    _v2_image_bytes,
-)
 from sightglass.v2.cli import run_cli
 from sightglass.v2.config import V2Home, atomic_write_private
 from sightglass.v2.errors import V2Error
 from sightglass.v2.ids import chat_id_for, encode_msg_id
 from sightglass.v2.snapshot import SnapshotPublisher, get_apfs_clone_id
 from sightglass.v2.steward import StewardService
+from tests.v2_fixtures import (
+    SYNTHETIC_IMAGE_KEY,
+    _pdf_bytes,
+    _png_bytes,
+    _v2_image_bytes,
+)
 
 
 def _sqlcipher() -> Any:
@@ -847,6 +847,60 @@ time.sleep(30)
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+    def test_mode_b_lazy_export_and_raw_decrypt_fallback_with_wal(self) -> None:
+        from unittest import mock
+
+        from sightglass.v2.config import CallerProfile, KeyStore
+        from sightglass.v2.engine import V2Engine
+
+        pub = SnapshotPublisher(self.home, self.source_root, wechat_plist=self.plist_path)
+        pub.refresh()
+        keys = KeyStore.load(self.home.keys_path, home=self.home)
+
+        # 1. Lazy export: reading peer_a only exports contact/session/message_0/message_1.
+        eng_lazy = V2Engine(self.home, keys, cache_connections=False)
+        try:
+            rows, _ = eng_lazy.read(chat_id_for(self.peer_a), CallerProfile.owner_default())
+            self.assertTrue(any(m["text"] == "WAL里的新消息" for m in rows))
+            self.assertIn("contact/contact.db", eng_lazy._decrypted_paths)
+            self.assertIn("session/session.db", eng_lazy._decrypted_paths)
+            self.assertIn("message/message_0.db", eng_lazy._decrypted_paths)
+            self.assertIn("message/message_1.db", eng_lazy._decrypted_paths)
+            self.assertNotIn("message/media_0.db", eng_lazy._decrypted_paths)
+            self.assertNotIn("message/message_resource.db", eng_lazy._decrypted_paths)
+        finally:
+            eng_lazy.close()
+
+        # 2. Fallback: when sqlcipher_export raises OperationalError, raw SQLCipher 4 decrypt
+        #    folds WAL frames cleanly and serves both contact.db and WAL message rows.
+        sqlite = _sqlcipher()
+        eng_fb = V2Engine(self.home, keys, cache_connections=False)
+        orig_open = eng_fb._open_sqlcipher_ro
+
+        def failing_export(db_path: Path, key_hex: str, salt_hex: str, *, query_only: bool = True):
+            conn = orig_open(db_path, key_hex, salt_hex, query_only=query_only)
+            if not query_only:
+
+                class _FailingConn:
+                    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                        if "sqlcipher_export" in sql:
+                            raise sqlite.OperationalError("database disk image is malformed")
+                        return conn.execute(sql, *args, **kwargs)
+
+                    def close(self) -> None:
+                        conn.close()
+
+                return _FailingConn()
+            return conn
+
+        try:
+            with mock.patch.object(eng_fb, "_open_sqlcipher_ro", side_effect=failing_export):
+                rows, _ = eng_fb.read(chat_id_for(self.peer_a), CallerProfile.owner_default())
+            self.assertTrue(any(m["text"] == "WAL里的新消息" for m in rows))
+            self.assertTrue(any("peer-with-status-3" in m["text"] for m in rows))
+        finally:
+            eng_fb.close()
 
 
 if __name__ == "__main__":

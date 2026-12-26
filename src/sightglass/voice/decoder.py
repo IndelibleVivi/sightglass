@@ -58,9 +58,7 @@ class DecodedAudio:
 
 
 def _blocked(reason: str, *, stage: str = "decode") -> SightglassError:
-    return SightglassError(
-        ErrorCode.RESOURCE_BLOCKED, details={"reason": reason, "stage": stage}
-    )
+    return SightglassError(ErrorCode.RESOURCE_BLOCKED, details={"reason": reason, "stage": stage})
 
 
 def _timeout(reason: str, *, stage: str = "decode") -> SightglassError:
@@ -84,9 +82,7 @@ class SilkDecoder:
         self.timeout_seconds = float(timeout_seconds)
         self.max_silk_bytes = int(max_silk_bytes)
         self.max_pcm_seconds = int(max_pcm_seconds)
-        self.max_pcm_bytes = min(
-            MAX_PCM_BYTES, self.max_pcm_seconds * PCM_SAMPLE_RATE * 2
-        )
+        self.max_pcm_bytes = min(MAX_PCM_BYTES, self.max_pcm_seconds * PCM_SAMPLE_RATE * 2)
 
     @staticmethod
     def available() -> bool:

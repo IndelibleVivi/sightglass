@@ -1,15 +1,4 @@
-"""Apple SpeechAnalyzer transcription over the precompiled Swift helper.
-
-The helper is a private, precompiled executable (``scripts/compile-voice-helper.sh``)
-that runs Apple's on-device ``SpeechAnalyzer`` + ``SpeechTranscriber`` over one audio
-file and prints one JSON line.  This module starts one helper per job with a wall-clock
-watchdog, bounded streams, and a process-group kill, so a stuck or chatty helper cannot
-hold the daemon or grow without limit.
-
-The helper process's RSS is deliberately *not* treated as proof of anything about the
-machine: macOS speech assets are shared system resources, and the daemon only bounds its
-own child's runtime and output.
-"""
+"""Apple SpeechAnalyzer transcription over the precompiled Swift helper."""
 
 from __future__ import annotations
 
@@ -18,17 +7,12 @@ import os
 import stat
 import time
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from sightglass.contracts.errors import ErrorCode, SightglassError
-from sightglass.contracts.voice import VoiceTranscription
-from sightglass.storage import StorageBudget
 
-from .capture import CapturedVoice, VoiceCapture
-from .decoder import DecodedAudio, SilkDecoder, pcm_recipe
 from .subprocess import BoundedProcessError, run_bounded
 
 HELPER_NAME = "sightglass-transcribe"
@@ -46,12 +30,8 @@ _ENV_DENY_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "KEY")
 
 def helper_environment(environment: Mapping[str, str] | None = None) -> dict[str, str]:
     """Pass only the variables the helper needs, never credential-shaped ones."""
-
     source = dict(os.environ if environment is None else environment)
-    allowed: dict[str, str] = {}
-    for name in _ENV_ALLOWLIST:
-        if name in source:
-            allowed[name] = source[name]
+    allowed = {name: source[name] for name in _ENV_ALLOWLIST if name in source}
     return {
         name: value
         for name, value in allowed.items()
@@ -92,8 +72,7 @@ class HelperTranscript:
 
 
 def probe_helper(path: Path | None) -> HelperReadiness:
-    """Content-free readiness of the compiled helper (no subprocess, no path in output)."""
-
+    """Content-free readiness of the compiled helper."""
     if path is None:
         return HelperReadiness(False, False, "helper_not_configured")
     try:
@@ -221,94 +200,3 @@ def _parse_transcript(stdout: bytes, *, fallback_locale: str) -> HelperTranscrip
         os_version=str(os_version) if isinstance(os_version, str) else None,
         segments=len(segments) if isinstance(segments, list) else 0,
     )
-
-
-class AppleSilkTranscriber:
-    """Capture → bounded decode → Apple helper, with a content-free provenance record."""
-
-    def __init__(
-        self,
-        *,
-        capture: VoiceCapture,
-        decoder: SilkDecoder,
-        helper: AppleSpeechHelper,
-        recipe_engine: str = "sightglass.voice.apple-silk.v1",
-        storage: StorageBudget | None = None,
-    ) -> None:
-        self.capture = capture
-        self.decoder = decoder
-        self.helper = helper
-        self.recipe_engine = recipe_engine
-        self.storage = storage
-
-    def transcribe(
-        self, job: dict[str, Any], *, duration_ms: int, deadline: float | None
-    ) -> VoiceTranscription:
-        budget = self.storage
-        reservation = (
-            budget.reserve(self.capture.max_bytes + self.decoder.max_pcm_bytes, background=True)
-            if budget is not None else nullcontext()
-        )
-        with reservation:
-            return self._transcribe(job, duration_ms=duration_ms, deadline=deadline)
-
-    def _transcribe(
-        self, job: dict[str, Any], *, duration_ms: int, deadline: float | None
-    ) -> VoiceTranscription:
-        captured: CapturedVoice | None = None
-        pcm_path: Path | None = None
-        try:
-            captured = self.capture.capture(job)
-            pcm_path = self.capture.staging_path(captured.job_id, "pcm")
-            decoded = self.decoder.decode(captured.silk_path, pcm_path, deadline=deadline)
-            transcript = self.helper.transcribe_pcm(pcm_path, deadline=deadline)
-            return VoiceTranscription(
-                text=transcript.text,
-                provenance=self._provenance(
-                    captured=captured,
-                    decoded=decoded,
-                    transcript=transcript,
-                    declared_duration_ms=duration_ms,
-                ),
-            )
-        finally:
-            if captured is not None:
-                captured.release()
-            if pcm_path is not None:
-                try:
-                    pcm_path.unlink()
-                except OSError:
-                    pass
-            if self.storage is not None:
-                paths = [path for path in (pcm_path, captured.silk_path if captured else None)
-                         if path is not None]
-                self.storage.track(*paths)
-
-    def _provenance(
-        self,
-        *,
-        captured: CapturedVoice,
-        decoded: DecodedAudio,
-        transcript: HelperTranscript,
-        declared_duration_ms: int,
-    ) -> dict[str, Any]:
-        return {
-            "schema": "sightglass.voice-provenance.v1",
-            "recipe": {
-                "engine": self.recipe_engine,
-                "decoder": decoded.decoder,
-                "decoder_envelope": decoded.envelope,
-                "pcm": pcm_recipe(),
-            },
-            "input": {
-                "resource_revision": captured.resource_revision,
-                "input_digest": captured.input_digest,
-                "silk_bytes": captured.byte_size,
-                "pcm_bytes": decoded.byte_size,
-                "pcm_frames": decoded.frames,
-                "decoded_duration_ms": decoded.duration_ms,
-                "declared_duration_ms": declared_duration_ms,
-            },
-            "recognizer": transcript.provenance(),
-            "derived": {"kind": "derived_transcript", "translation": False},
-        }

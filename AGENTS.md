@@ -2,51 +2,44 @@
 
 ## Authority, Remote & Licensing
 
-- **Specifications & status:** `docs/SPEC-V2.md` (2026-12-26) is the accepted v2 target specification (design baseline; pre-implementation) for the local-first APFS snapshot, keyless plain-CLI, and dialogue-window hybrid IR redesign. `docs/SPEC.md` (v0.4) and `docs/RETRIEVAL-SPEC.md` (SG-051–059) govern the existing `0.1.0.dev1` codebase on disk until v2 cutover; `docs/IMPLEMENTATION-PLAN.md` owns M0–M7 coverage and the `V2-M0`–`V2-M4` roadmap; `docs/current-state.md` owns public source/candidate/release status. Subsystem contracts live in `docs/SOURCE-ADAPTER.md`, `docs/SOURCE-ACCESS.md`, `docs/MCP-CONTRACT.md`, `docs/SECURITY.md`, `docs/OPERATIONS.md`, and `docs/VPS-MIGRATION.md`.
+- **Specifications & status:** `docs/SPEC-V2.md` (2026-12-26) is the active Sightglass v2 (`2.0.0.dev0`) specification (`V2-M0`–`V2-M4` implemented on `spec/v2-local-first`; v0.4 retired). `docs/IMPLEMENTATION-PLAN.md` owns milestone status; `docs/current-state.md` owns public source/verification status. Subsystem contracts live in `docs/ARCHITECTURE.md`, `docs/SOURCE-ADAPTER.md`, `docs/SOURCE-ACCESS.md`, `docs/MCP-CONTRACT.md`, `docs/SECURITY.md`, and `docs/OPERATIONS.md`.
 - **Canonical public history:** `IndelibleVivi/sightglass` is the sole editing and push destination; never resume pushes to former private history or import former private ancestry.
-- **Licensing (`LICENSING.md`):** Software/functional material is `AGPL-3.0-only`; independent documentation/diagrams/content are `CC BY-NC-SA 4.0`. Preserve `NOTICE.md` and `docs/WGO-REUSE-MAP.md` before reusing any WGO code.
-- **Packaging (`MANIFEST.in`):** Retain Swift/helper/build/contract sources and license files; never bundle runtime state, credentials, real-account data, or the unaudited SILK codec. Production deploys use an isolated non-editable wheel environment, never an editable checkout.
+- **Licensing (`LICENSING.md`):** Software/functional material is `AGPL-3.0-only`; independent documentation/diagrams/content are `CC BY-NC-SA 4.0`. Preserve `LICENSE`, `LICENSE-DOCUMENTATION.md`, `LICENSING.md`, `NOTICE.md`, and `docs/WGO-REUSE-MAP.md`.
+- **Packaging (`MANIFEST.in`):** Retain Swift/helper/build/contract sources and license files; never bundle runtime state, credentials, real-account data, or unaudited SILK codecs. Production installs use an isolated non-editable wheel venv on internal APFS (avoid spaces/external volumes for `LaunchAgent` wrappers).
 
 ## Package Layout
 
 | Path | Owns |
 | --- | --- |
-| `src/sightglass/contracts/` | Versioned internal/external data contracts |
-| `src/sightglass/source/` | Provider registry, read-only SQLCipher `MacOSWeChatSourceProvider`, WAL-aware sessions, identity & link extraction |
-| `src/sightglass/model/` | `window.db` schema (v10+), WAL/busy-timeout/FK invariants, lexical trigram & link stores, backups & compact candidate |
-| `src/sightglass/residency/`, `resources/` | `keep`/`recent`/`on_demand` residency policy, content-addressed cache (`0700`/`0600`), bounded decoding |
-| `src/sightglass/reader/`, `policy/` | Hydrate, cursors, replica/daily recents, delivery files, server-side reader/conversation ACL |
-| `src/sightglass/runtime/`, `voice/`, `semantic/` | Daemon lifecycle, Edge relay/spool, macOS `source_access` bridge, Linux/macOS voice helpers, optional BGE-M3/Vectorize lane |
-| `src/sightglass/mcp/` | Thin stdio bridge (`tools.py`, `projection.py`) — zero source SQL, parsing, or identity merging here |
+| `src/sightglass/v2/` | Core v2 runtime: `config`, `snapshot`, `engine`, `parser`, `ids`, `url_redaction`, `resources`, `search`, `steward`, `cli`, `ssh_readonly`, `mcp` (`< 200` LOC, 5 tools) |
+| `src/sightglass/source/macos_wechat/` | Page-1 HMAC verifier (`keys.py`), `NativeImageIndex`, `NativeVoiceIndex` |
+| `src/sightglass/resources/` | MIME sniffing, strict text decoding (`processors.py`), V2 `.dat` image decoder (`v2.py`) |
+| `src/sightglass/voice/` | Bounded SILK→PCM decode child and Apple `SpeechAnalyzer` helper wrapper |
+| `src/sightglass/runtime/` | Keychain interface (`secrets.py`) and macOS bookmark lease bridge (`source_access.py`) |
 | `swift/` | `sightglass-transcribe` (`SpeechAnalyzer`) & `sightglass-source-access` macOS helpers |
-| `docs/assets/` | Paired `README.md` / `README.zh-CN.md`, `architecture.mmd` + hand-authored `architecture.svg`, `mark.svg` & `banner.png` |
+| `docs/assets/` | `mark.svg` (unchanged), `banner.svg` + `banner.png`, `architecture.mmd` + `architecture.svg`, `visual-tokens.json` |
 
 ## Non-Negotiable Hard Boundaries
 
-- **Zero WeChat mutation & zero network fetch:** Native DB handles must stay `mode=ro` + `query_only`. Never write to WeChat, re-sign/inject apps, implicitly fetch URLs/resources, or open a public listener.
-- **Real data & credentials never enter Git:** Keep real accounts, contact labels, message bodies, decoder/signing keys, raw captures, and local paths out of tests, docs, receipts, and Git. Fixtures must be unmistakably synthetic.
-- **Key & scope discipline:** Native image decoder keys belong in Keychain / FileSecretStore only (never argv/logs/`window.db`). Native init defaults to a single-conversation allowlist (`all_except_denylist` needs explicit owner consent). Server injects reader identity; never accept it from MCP args.
-- **URL egress exception:** Only `find_links` and `retrieve` may project full observed raw/normalized URLs; ordinary message reads omit raw URL, credentials, port, query, and fragment.
-- **Optional semantic lane:** BGE-M3 + Vectorize stays disabled by default and requires explicit operator consent for exact source account + conversation list.
-- **Identity & cursor integrity:** Link canonical participants only via eligible source keys (never display names/avatars). Signed cursors bind reader/account/conversation/filter/shard-generation scope; never fall back silently on stale cursors or use `UNKNOWN` as `ABSENT`/`PASS`.
-- **No Pro model substitution in acceptance tests:** Acceptance runs must use the operator-selected ordinary model and reasoning intensity; if unavailable, report a blocker rather than substituting Pro.
+- **Zero WeChat mutation & zero network fetch:** Handles against `db_snapshot/` stay `mode=ro` + `query_only = ON`. Mode B folds `-wal` frames solely inside a private disposable `0700` temp copy, never in `db_snapshot/` or WeChat. Never inject/re-sign apps, implicitly fetch URLs, or open a public listener.
+- **Real data & credentials never enter Git:** Keep real accounts, contact labels, message bodies, keys, raw captures, and local paths out of tests, docs, receipts, and Git. Fixtures must be unmistakably synthetic.
+- **Key, URL & ACL discipline:** Keys belong in Keychain / `0600` `keys.json` only (never argv/logs/manifests). Ordinary reads redact URLs unless `--raw-urls` is passed and permitted by the caller profile. Non-owner profiles default to least-privilege `allowlist`. `sightglass-ssh-readonly` executes no shell and restricts `resource --view` to `meta`/`text`. `sightglass-mcp` pins `home`/`profile` on the server closure.
+- **Identity integrity:** Direct chats follow `v6.r2` same-shard `Name2Id` priority over `status=3`; unmapped nonzero `real_sender_id` stays `unresolved`; homonyms are never merged.
+- **Semantic privacy:** Default Tier 1 loopback; Tier 2 private/tailnet; Tier 3 external API requires exact chat allowlist (`semantic.egress_allowlist`).
+- **No Pro model substitution in acceptance tests:** Acceptance runs must use the operator-selected ordinary model and reasoning intensity; report a blocker rather than substituting Pro.
 
 ## Verification & CI
 
-- **CI ownership:** GitHub Actions (`.github/workflows/synthetic.yml`) is the sole primary CI owner (portable Linux + full macOS suite, zero real-account jobs). Both jobs run `scripts/check-installed-wheel.py`.
+- **CI ownership:** GitHub Actions (`.github/workflows/synthetic.yml`) runs portable Linux unit tests + isolated wheel check (no `sqlcipher3`) and full macOS suite + `pyright` + isolated wheel check.
 - **Local canonical checks:**
   ```bash
-  uv sync --frozen --extra dev --extra macos-wechat --extra voice
-  uv run python -m unittest discover -s tests -t . -p 'test_*.py'
-  uv run python -m compileall -q src tests
-  uv run ruff check src tests
+  uv run ruff format src tests examples scripts
+  uv run ruff check src tests examples scripts
   uv run pyright
+  uv run python -m compileall -q src tests examples scripts
+  uv run python -m unittest discover -s tests -t . -p 'test_*.py'
   uv build
   uv run python scripts/check-installed-wheel.py
   git diff --check
   ```
-- Tests that mutate process-global state in-process (especially `RLIMIT_FSIZE`) must restore it so later file-writing tests do not fail. Real speech/audio tests use `say` synthesis only; never commit real speech/SILK/PCM bytes.
-
-## Documentation Triggers
-
-- Keep `README.md` and `README.zh-CN.md` aligned; update `docs/SOURCE-ADAPTER.md`, `docs/MCP-CONTRACT.md`, `docs/SECURITY.md`, `docs/IMPLEMENTATION-PLAN.md`, and `docs/current-state.md` when their contracts or evidence change. Update `architecture.mmd` + `architecture.svg` together and inspect visually.
+- Keep `README.md` and `README.zh-CN.md` aligned; update `architecture.mmd` + `architecture.svg` together and inspect rendered PNGs visually.

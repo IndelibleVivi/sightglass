@@ -1,1 +1,1 @@
-"""Long-running daemon, private IPC, and operator control plane."""
+"""Optional macOS secret store and source-access bookmark lease bridge."""

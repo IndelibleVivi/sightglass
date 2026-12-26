@@ -1,3 +1,3 @@
-"""Sightglass synthetic-first read service."""
+"""Sightglass local-first read-only WeChat runtime."""
 
-__version__ = "0.1.0.dev1"
+__version__ = "2.0.0.dev0"

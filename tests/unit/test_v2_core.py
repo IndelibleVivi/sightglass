@@ -321,6 +321,49 @@ class KeylessBrokerTests(unittest.TestCase):
             finally:
                 svc.stop()
 
+    def test_deferred_initial_refresh_binds_socket_immediately(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-def-") as tmp:
+            steward_home = V2Home(Path(tmp) / "st")
+            steward_home.ensure_private_dirs()
+            svc = StewardService(
+                steward_home,
+                keys_override=KeyStore(db_keys={}),
+                config_override={"timezone": "Asia/Shanghai"},
+            )
+            svc.publisher = mock.Mock()
+            release = threading.Event()
+            entered = threading.Event()
+
+            def slow_refresh() -> dict[str, object]:
+                entered.set()
+                release.wait(timeout=5.0)
+                return {"cloned": False}
+
+            fake_rows = [{"chat_id": "sgchat_demo", "name": "友人甲", "kind": "direct"}]
+            with (
+                mock.patch.object(svc, "refresh_snapshot", side_effect=slow_refresh),
+                mock.patch.object(svc.engine, "sessions", return_value=(fake_rows, [])),
+            ):
+                svc.start(defer_initial_refresh=True)
+                try:
+                    self.assertTrue(steward_home.socket_path.exists())
+                    self.assertTrue(entered.wait(timeout=2.0))
+                    self.assertFalse(release.is_set())
+                    client_home = Path(tmp) / "cli"
+                    client_home.mkdir(mode=0o700)
+                    os.symlink(steward_home.socket_path, client_home / "query.sock")
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    rc = run_cli(
+                        ["--home", str(client_home), "sessions"],
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                    self.assertEqual(rc, 0, stderr.getvalue())
+                    self.assertEqual(json.loads(stdout.getvalue().strip()), fake_rows[0])
+                finally:
+                    release.set()
+                    svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

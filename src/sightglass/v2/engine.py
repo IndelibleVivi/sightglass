@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import atexit
 import fcntl
+import hashlib
+import hmac
 import importlib
 import os
 import re
 import shutil
 import signal
 import sqlite3
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -21,9 +25,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 from sightglass.source.macos_wechat.keys import PAGE_SIZE, verify_page1
 
-from .config import CallerProfile, KeyStore, V2Home
+from .config import CallerProfile, KeyStore, V2Home, atomic_write_private
 from .errors import V2Error
 from .ids import (
     chat_id_for,
@@ -39,7 +45,7 @@ from .parser import (
     msg_table_name,
     parse_v2_message,
 )
-from .snapshot import load_manifest, read_wechat_bundle_info
+from .snapshot import _clonefile_in_process, load_manifest, read_wechat_bundle_info
 from .url_redaction import redact_text_urls
 
 _MSG_SHARD_RE = re.compile(r"^message/(?:biz_)?message_\d+\.db$")
@@ -255,11 +261,70 @@ class V2Engine:
             conn.execute("PRAGMA query_only = ON")
         return conn
 
-    def _ensure_mode_b_decrypted(self, relative: str) -> Path:
+    @staticmethod
+    def _copy_or_clone(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        if sys.platform == "darwin":
+            try:
+                _clonefile_in_process(src, dst)
+                return
+            except (V2Error, OSError):
+                if dst.exists():
+                    dst.unlink()
+        shutil.copy2(src, dst)
+
+    def _raw_decrypt_sqlcipher4(
+        self, enc_copy: Path, plain_path: Path, key_hex: str, salt_hex: str
+    ) -> None:
+        """Decrypt a private SQLCipher 4 staging copy page-by-page after WAL folding.
+
+        Used as a fallback when ``sqlcipher_export`` aborts on benign WCDB duplicate
+        overflow references inside unused tables. Never touches ``db_snapshot``.
+        """
+        wal_path = Path(f"{enc_copy}-wal")
+        if wal_path.is_file():
+            sqlite = importlib.import_module("sqlcipher3.dbapi2")
+            conn = sqlite.connect(str(enc_copy))
+            try:
+                conn.execute(f'''PRAGMA key = "x'{key_hex}{salt_hex}'"''')
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                conn.close()
+        data = enc_copy.read_bytes()
+        if len(data) < PAGE_SIZE or len(data) % PAGE_SIZE != 0:
+            raise V2Error("key_refresh_required", f"invalid shard size: {enc_copy.name}")
+        raw_key = bytes.fromhex(key_hex)
+        salt = data[:16]
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = hashlib.pbkdf2_hmac("sha512", raw_key, mac_salt, 2, dklen=32)
+        out = bytearray()
+        page_count = len(data) // PAGE_SIZE
+        for pno in range(1, page_count + 1):
+            page = data[(pno - 1) * PAGE_SIZE : pno * PAGE_SIZE]
+            off = 16 if pno == 1 else 0
+            verifier = hmac.new(mac_key, page[off : PAGE_SIZE - 64], hashlib.sha512)
+            verifier.update(struct.pack("<I", pno))
+            if not hmac.compare_digest(verifier.digest(), page[PAGE_SIZE - 64 :]):
+                raise V2Error(
+                    "key_refresh_required",
+                    f"SQLCipher page {pno} HMAC mismatch for {enc_copy.name}",
+                )
+            iv = page[PAGE_SIZE - 80 : PAGE_SIZE - 64]
+            decryptor = Cipher(algorithms.AES(raw_key), modes.CBC(iv)).decryptor()
+            pt = decryptor.update(page[off : PAGE_SIZE - 80]) + decryptor.finalize()
+            if pno == 1:
+                out.extend(b"SQLite format 3\x00")
+            out.extend(pt)
+            out.extend(b"\x00" * 80)
+        # Switch journal format bytes to single-file rollback since WAL is folded.
+        out[18] = 1
+        out[19] = 1
+        atomic_write_private(plain_path, bytes(out), 0o600)
+
+    def _ensure_mode_b_staged(self, relative: str) -> tuple[Path, str, str]:
+        """Stage a CoW encrypted copy of one shard (+ -wal) inside self._temp_dir."""
         assert self._temp_dir is not None
-        cached = self._decrypted_paths.get(relative)
-        if cached is not None and cached.is_file():
-            return cached
         ok, reason, salt_hex = self._verify_page1_file(relative)
         if not ok or salt_hex is None:
             raise V2Error(
@@ -270,27 +335,61 @@ class V2Engine:
         key_hex = self.keys.key_hex_for(relative)
         assert key_hex is not None
         enc_copy = self._temp_dir / "enc" / relative
-        enc_copy.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        src_db = self.home.snapshot_dir / relative
-        shutil.copy2(src_db, enc_copy)
-        src_wal = Path(f"{src_db}-wal")
-        if src_wal.is_file() and not src_wal.is_symlink():
-            shutil.copy2(src_wal, Path(f"{enc_copy}-wal"))
+        if not enc_copy.is_file():
+            enc_copy.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            src_db = self.home.snapshot_dir / relative
+            self._copy_or_clone(src_db, enc_copy)
+            src_wal = Path(f"{src_db}-wal")
+            if src_wal.is_file() and not src_wal.is_symlink():
+                self._copy_or_clone(src_wal, Path(f"{enc_copy}-wal"))
+        return enc_copy, key_hex, salt_hex
+
+    def _ensure_mode_b_decrypted(self, relative: str) -> Path:
+        assert self._temp_dir is not None
+        cached = self._decrypted_paths.get(relative)
+        if cached is not None and cached.is_file():
+            return cached
+        enc_copy, key_hex, salt_hex = self._ensure_mode_b_staged(relative)
         plain_path = self._temp_dir / "plain" / relative
         plain_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Source encrypted copy remains mode=ro via URI; query_only is omitted
         # solely so sqlcipher_export can write the attached private temp file.
         conn = self._open_sqlcipher_ro(enc_copy, key_hex, salt_hex, query_only=False)
+        export_failed = False
         try:
             escaped = str(plain_path).replace("'", "''")
             conn.execute(f"ATTACH DATABASE '{escaped}' AS plaintext KEY ''")
             conn.execute("SELECT sqlcipher_export('plaintext')")
             conn.execute("DETACH DATABASE plaintext")
+        except Exception:
+            export_failed = True
         finally:
             conn.close()
+        if export_failed:
+            plain_path.unlink(missing_ok=True)
+            self._raw_decrypt_sqlcipher4(enc_copy, plain_path, key_hex, salt_hex)
         os.chmod(plain_path, 0o600)
         self._decrypted_paths[relative] = plain_path
         return plain_path
+
+    @contextmanager
+    def _open_metadata_ro(self, relative: str) -> Iterator[Any]:
+        """Yield a short-lived read-only SQLCipher handle without full Mode B export.
+
+        Stages a private CoW copy in ``self._temp_dir`` for Mode B so WAL ``-shm``
+        index files are never written inside ``db_snapshot``.
+        """
+        with self._lock:
+            if self.cache_connections or relative in self._decrypted_paths:
+                with self.open_shard(relative) as conn:
+                    yield conn
+                return
+            enc_copy, key_hex, salt_hex = self._ensure_mode_b_staged(relative)
+            conn = self._open_sqlcipher_ro(enc_copy, key_hex, salt_hex)
+            try:
+                yield conn
+            finally:
+                conn.close()
 
     @contextmanager
     def open_shard(self, relative: str) -> Iterator[Any]:
@@ -325,7 +424,7 @@ class V2Engine:
 
     def _probe_shard_schema(self, relative: str) -> tuple[bool, str | None]:
         try:
-            with self.open_shard(relative) as conn:
+            with self._open_metadata_ro(relative) as conn:
                 tables = {
                     str(row[0])
                     for row in conn.execute(
@@ -368,7 +467,7 @@ class V2Engine:
         """Verify page-1 HMAC and basic schema independently of WeChat app version."""
         self._manifest()
         with self._lock:
-            if self.cache_connections and self._cached_verify is not None:
+            if self._cached_verify is not None:
                 return list(self._cached_verify[0]), [dict(x) for x in self._cached_verify[1]]
             verified: list[str] = []
             unreadable: list[dict[str, str]] = []
@@ -382,8 +481,7 @@ class V2Engine:
                     unreadable.append({"shard": rel, "reason": schema_reason or "schema_invalid"})
                     continue
                 verified.append(rel)
-            if self.cache_connections:
-                self._cached_verify = (verified, unreadable)
+            self._cached_verify = (verified, unreadable)
             return list(verified), [dict(x) for x in unreadable]
 
     def _warnings_for_unreadable(self, unreadable: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -507,7 +605,7 @@ class V2Engine:
     def _contacts_map(self) -> dict[str, tuple[str, str]]:
         self._manifest()
         with self._lock:
-            if self.cache_connections and self._cached_contacts is not None:
+            if self._cached_contacts is not None:
                 return self._cached_contacts
         with self.open_shard("contact/contact.db") as conn:
             rows = conn.execute("SELECT username, nick_name, remark FROM contact").fetchall()
@@ -517,14 +615,13 @@ class V2Engine:
             if username:
                 result[username] = (str(row["nick_name"] or ""), str(row["remark"] or ""))
         with self._lock:
-            if self.cache_connections:
-                self._cached_contacts = result
+            self._cached_contacts = result
         return result
 
     def _sessions_map(self) -> dict[str, tuple[int, int]]:
         self._manifest()
         with self._lock:
-            if self.cache_connections and self._cached_sessions is not None:
+            if self._cached_sessions is not None:
                 return self._cached_sessions
         with self.open_shard("session/session.db") as conn:
             rows = conn.execute(
@@ -540,8 +637,7 @@ class V2Engine:
                     max(0, int(row["unread_count"] or 0)),
                 )
         with self._lock:
-            if self.cache_connections:
-                self._cached_sessions = result
+            self._cached_sessions = result
         return result
 
     def _shard_tables_and_names(
@@ -549,9 +645,9 @@ class V2Engine:
     ) -> tuple[frozenset[str], dict[int, str], frozenset[str]]:
         self._manifest()
         with self._lock:
-            if self.cache_connections and relative in self._cached_shard_meta:
+            if relative in self._cached_shard_meta:
                 return self._cached_shard_meta[relative]
-        with self.open_shard(relative) as conn:
+        with self._open_metadata_ro(relative) as conn:
             msg_tables = frozenset(
                 str(r[0])
                 for r in conn.execute(
@@ -574,22 +670,20 @@ class V2Engine:
                         id_to_name[int(row[0])] = str(row[1])
         value = (msg_tables, id_to_name, frozenset(id_to_name.values()))
         with self._lock:
-            if self.cache_connections:
-                self._cached_shard_meta[relative] = value
+            self._cached_shard_meta[relative] = value
         return value
 
     def _table_columns(self, relative: str, table: str) -> frozenset[str]:
         key = (relative, table)
         with self._lock:
-            if self.cache_connections and key in self._cached_table_cols:
+            if key in self._cached_table_cols:
                 return self._cached_table_cols[key]
-        with self.open_shard(relative) as conn:
+        with self._open_metadata_ro(relative) as conn:
             cols = frozenset(
                 str(r[1]) for r in conn.execute(f"PRAGMA table_info([{table}])").fetchall()
             )
         with self._lock:
-            if self.cache_connections:
-                self._cached_table_cols[key] = cols
+            self._cached_table_cols[key] = cols
         return cols
 
     def catalog_entries(

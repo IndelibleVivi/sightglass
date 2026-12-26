@@ -1,0 +1,143 @@
+"""Optional stateless 5-tool stdio MCP bridge (`sightglass-mcp`) for Sightglass v2."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from typing import Any, Literal
+
+from mcp.server.fastmcp import FastMCP
+
+from .cli import execute_request
+from .config import V2Home
+from .errors import V2Error
+
+
+def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) -> FastMCP:
+    """Build a stateless FastMCP stdio server pinned to one home and caller profile."""
+    resolved_home = home if home is not None else V2Home.resolve()
+    pinned_profile = profile or os.environ.get("SIGHTGLASS_PROFILE") or None
+    server = FastMCP("sightglass")
+
+    def _call(op: str, *, refresh: bool = False, **kwargs: Any) -> dict[str, Any]:
+        req = {"op": op, "refresh": refresh, "profile": pinned_profile, "args": kwargs}
+        try:
+            rows, warnings = execute_request(resolved_home, req)
+        except V2Error as exc:
+            payload = {"error": exc.code, "message": exc.message, "details": exc.details}
+            raise RuntimeError(json.dumps(payload, ensure_ascii=False)) from exc
+        return {"items": rows, "warnings": warnings}
+
+    @server.tool(
+        name="wechat_status",
+        description="Report snapshot freshness, shard status, broker state, and index coverage.",
+    )
+    def wechat_status(diagnostic: bool = False) -> dict[str, Any]:
+        return _call("status", diagnostic=diagnostic)
+
+    @server.tool(
+        name="wechat_sessions",
+        description="List recent direct and group WeChat conversations.",
+    )
+    def wechat_sessions(
+        limit: int = 20,
+        kind: Literal["all", "direct", "group"] = "all",
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return _call("sessions", refresh=refresh, limit=limit, kind=kind)
+
+    @server.tool(
+        name="wechat_read",
+        description="Read messages from one conversation, optionally around an anchor.",
+    )
+    def wechat_read(
+        chat: str,
+        limit: int = 100,
+        hours: float | None = None,
+        around: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        context: int = 20,
+        speaker: str | None = None,
+        raw_urls: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return _call(
+            "read",
+            refresh=refresh,
+            chat=chat,
+            limit=limit,
+            hours=hours,
+            around=around,
+            after=after,
+            before=before,
+            context=context,
+            speaker=speaker,
+            raw_urls=raw_urls,
+        )
+
+    @server.tool(
+        name="wechat_search",
+        description="Search dialogue windows across direct and group chats (default scope: all).",
+    )
+    def wechat_search(
+        query: str,
+        scope: Literal["all", "groups", "direct"] = "all",
+        chats: list[str] | None = None,
+        days: int = 30,
+        after: str | None = None,
+        before: str | None = None,
+        mode: Literal["auto", "lexical", "hybrid", "semantic"] = "auto",
+        rerank: bool = False,
+        window: int = 3,
+        limit: int = 30,
+        raw_urls: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return _call(
+            "search",
+            refresh=refresh,
+            query=query,
+            scope=scope,
+            chats=chats,
+            days=days,
+            after=after,
+            before=before,
+            mode=mode,
+            rerank=rerank,
+            window=window,
+            limit=limit,
+            raw_urls=raw_urls,
+        )
+
+    @server.tool(
+        name="wechat_resource",
+        description="Resolve, decode, transcribe, or stage one message attachment.",
+    )
+    def wechat_resource(
+        msg_id: str,
+        index: int = 0,
+        view: Literal["meta", "path", "text", "preview"] = "meta",
+        stage_dir: str | None = None,
+    ) -> dict[str, Any]:
+        return _call("resource", msg_id=msg_id, index=index, view=view, stage_dir=stage_dir)
+
+    return server
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="sightglass-mcp",
+        description="Stateless 5-tool stdio MCP bridge for Sightglass v2",
+    )
+    parser.add_argument("--home", default=None)
+    parser.add_argument("--profile", default=None)
+    args = parser.parse_args(argv)
+    home = V2Home.resolve(args.home)
+    server = build_mcp_server(home=home, profile=args.profile)
+    server.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -205,41 +205,40 @@ def _open_optional_source_access(
     helper_path = Path(str(sa["helper_path"]))
     account_id = str(sa.get("account_id") or source_root.parent.name)
     instance_id = str(sa.get("source_instance_id") or "sightglass-v2")
-    proof = sa.get("receiver_proof")
-    if not isinstance(proof, str) or not proof:
-        keychain_acct = sa.get("relay_secret_keychain_account")
-        if not isinstance(keychain_acct, str) or not keychain_acct:
-            raise V2Error(
-                "config_invalid",
-                "source_access requires receiver_proof or relay_secret_keychain_account",
-            )
-        try:
-            secret = KeychainSecretStore().get(keychain_acct)
-        except Exception:
-            secret = read_keychain_secret(keychain_acct)
-        ctx = ReceiverContext(
-            source_instance_id=instance_id,
-            account_id=account_id,
-            account_path=str(source_root.parent.resolve()),
-        )
-        proof = derive_receiver_proof(secret, ctx)
-    account = account_identity_from_source_root(source_root)
-    shared = (
-        shared_config_identities_from_source_root(source_root)
-        if bool(sa.get("include_shared_config", False))
-        else None
-    )
     try:
+        proof = sa.get("receiver_proof")
+        if not isinstance(proof, str) or not proof:
+            keychain_acct = sa.get("relay_secret_keychain_account")
+            if not isinstance(keychain_acct, str) or not keychain_acct:
+                raise V2Error(
+                    "config_invalid",
+                    "source_access requires receiver_proof or relay_secret_keychain_account",
+                )
+            try:
+                secret = KeychainSecretStore().get(keychain_acct)
+            except Exception:
+                secret = read_keychain_secret(keychain_acct)
+            ctx = ReceiverContext(
+                source_instance_id=instance_id,
+                account_id=account_id,
+                account_path=str(source_root.parent.resolve()),
+            )
+            proof = derive_receiver_proof(secret, ctx)
+        account = account_identity_from_source_root(source_root)
+        shared = (
+            shared_config_identities_from_source_root(source_root)
+            if bool(sa.get("include_shared_config", False))
+            else None
+        )
         return SourceAccessLease(
             helper_path,
             account,
             expected_shared_config=shared,
             receiver_proof=proof,
         )
-    except SourceAccessError as exc:
-        # macOS reboot can shift st_dev minor number; allow direct read-only access
-        # if the current GUI session already holds TCC read permission.
-        if exc.code == "source_access_account_binding_changed" and os.access(source_root, os.R_OK):
+    except (SourceAccessError, V2Error, RuntimeError):
+        # Allow direct read-only access if the current GUI session already holds TCC permission.
+        if os.access(source_root, os.R_OK):
             return None
         raise
 
@@ -425,19 +424,31 @@ class StewardService:
             except OSError:
                 pass
 
-    def _refresh_loop(self) -> None:
-        while not self._stop_event.wait(self.interval_seconds):
-            try:
-                self.refresh_snapshot()
-            except V2Error as exc:
-                self.last_refresh_error = exc.code
-            except Exception as exc:
-                self.last_refresh_error = type(exc).__name__
+    def _refresh_once_safe(self) -> None:
+        try:
+            if self._source_lease is None and self.source_root is not None:
+                self._source_lease = _open_optional_source_access(self.config, self.source_root)
+            self.refresh_snapshot()
+        except V2Error as exc:
+            self.last_refresh_error = exc.code
+        except Exception as exc:
+            self.last_refresh_error = type(exc).__name__
 
-    def start(self, *, install_signals: bool = False) -> None:
+    def _refresh_loop(self, *, run_immediately: bool = False) -> None:
+        if run_immediately and not self._stop_event.is_set():
+            self._refresh_once_safe()
+        while not self._stop_event.wait(self.interval_seconds):
+            self._refresh_once_safe()
+
+    def start(
+        self,
+        *,
+        install_signals: bool = False,
+        defer_initial_refresh: bool = False,
+    ) -> None:
         self._acquire_lock()
         try:
-            if self.source_root is not None:
+            if self.source_root is not None and not defer_initial_refresh:
                 try:
                     self._source_lease = _open_optional_source_access(self.config, self.source_root)
                     self.refresh_snapshot()
@@ -455,7 +466,11 @@ class StewardService:
             accept_thread.start()
             self._threads.append(accept_thread)
             if self.publisher is not None:
-                refresh_thread = threading.Thread(target=self._refresh_loop, daemon=True)
+                refresh_thread = threading.Thread(
+                    target=self._refresh_loop,
+                    kwargs={"run_immediately": defer_initial_refresh},
+                    daemon=True,
+                )
                 refresh_thread.start()
                 self._threads.append(refresh_thread)
         except BaseException:
@@ -479,7 +494,10 @@ class StewardService:
             worker.start()
 
     def serve_forever(self) -> None:
-        self.start(install_signals=True)
+        self.start(
+            install_signals=True,
+            defer_initial_refresh=self.home.manifest_path.is_file(),
+        )
         try:
             while not self._stop_event.wait(0.5):
                 pass

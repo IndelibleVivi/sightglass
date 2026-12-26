@@ -1,5 +1,1 @@
-"""First-party macOS WeChat encrypted-source provider."""
-
-from .provider import MacOSWeChatSourceProvider
-
-__all__ = ["MacOSWeChatSourceProvider"]
+"""macOS WeChat key verification and auxiliary index helpers for Sightglass v2."""

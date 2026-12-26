@@ -170,9 +170,7 @@ class NativeImageIndex:
     class degrades the affected mapping instead of failing the message source.
     """
 
-    def __init__(
-        self, open_database: Callable[[str], AbstractContextManager[Any]]
-    ) -> None:
+    def __init__(self, open_database: Callable[[str], AbstractContextManager[Any]]) -> None:
         self._open_database = open_database
 
     def entry_for(
@@ -220,9 +218,7 @@ class NativeImageIndex:
                 ).fetchall()
         except (TypeError, ValueError, IndexError):
             return None
-        stems = {
-            stem for stem in (packed_file_stem(row[0]) for row in rows) if stem is not None
-        }
+        stems = {stem for stem in (packed_file_stem(row[0]) for row in rows) if stem is not None}
         if len(stems) != 1:
             return None
         return NativeImageEntry(

@@ -23,8 +23,10 @@ def _try_broker(
     home: V2Home,
     request: dict[str, Any],
     *,
-    stdout: TextIO,
-    stderr: TextIO,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    rows_out: list[dict[str, Any]] | None = None,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> int | None:
     """Return exit code if Steward query.sock handled the call, or None if offline."""
     sock_path = home.socket_path
@@ -51,56 +53,68 @@ def _try_broker(
                 frame = json.loads(line)
                 ftype = frame.get("type")
                 if ftype == "row":
-                    emit_jsonl(frame["data"], stdout)
+                    if rows_out is not None:
+                        rows_out.append(frame["data"])
+                    elif stdout is not None:
+                        emit_jsonl(frame["data"], stdout)
                 elif ftype == "warning":
                     extra = {
                         k: v for k, v in frame.items() if k not in {"type", "warning", "message"}
                     }
-                    emit_stderr_warning(
-                        str(frame.get("warning") or "warning"),
-                        str(frame.get("message") or ""),
-                        stream=stderr,
-                        **extra,
-                    )
+                    if warnings_out is not None:
+                        warnings_out.append(
+                            {
+                                "warning": str(frame.get("warning") or "warning"),
+                                "message": str(frame.get("message") or ""),
+                                **extra,
+                            }
+                        )
+                    elif stderr is not None:
+                        emit_stderr_warning(
+                            str(frame.get("warning") or "warning"),
+                            str(frame.get("message") or ""),
+                            stream=stderr,
+                            **extra,
+                        )
                 elif ftype == "error":
-                    emit_stderr_error(
-                        V2Error(
-                            str(frame.get("code") or "error"),
-                            str(frame.get("message") or "request failed"),
-                            exit_code=int(frame.get("exit_code") or 1),
-                            details=frame.get("details")
-                            if isinstance(frame.get("details"), dict)
-                            else None,
-                        ),
-                        stderr,
+                    err = V2Error(
+                        str(frame.get("code") or "error"),
+                        str(frame.get("message") or "request failed"),
+                        exit_code=int(frame.get("exit_code") or 1),
+                        details=frame.get("details")
+                        if isinstance(frame.get("details"), dict)
+                        else None,
                     )
-                    return int(frame.get("exit_code") or 1)
+                    if rows_out is not None:
+                        raise err
+                    if stderr is not None:
+                        emit_stderr_error(err, stderr)
+                    return err.exit_code
                 elif ftype == "ok":
                     return 0
         finally:
             stream.close()
-        emit_stderr_error(
-            V2Error("steward_unavailable", "Steward connection closed unexpectedly", exit_code=2),
-            stderr,
-        )
+        err = V2Error("steward_unavailable", "Steward connection closed unexpectedly", exit_code=2)
+        if rows_out is not None:
+            raise err
+        if stderr is not None:
+            emit_stderr_error(err, stderr)
         return 2
     except OSError as exc:
-        emit_stderr_error(
-            V2Error("steward_unavailable", f"Steward IPC error: {exc}", exit_code=2),
-            stderr,
-        )
+        err = V2Error("steward_unavailable", f"Steward IPC error: {exc}", exit_code=2)
+        if rows_out is not None:
+            raise err from exc
+        if stderr is not None:
+            emit_stderr_error(err, stderr)
         return 2
     finally:
         client.close()
 
 
-def _run_mode_b(
+def _execute_mode_b(
     home: V2Home,
     request: dict[str, Any],
-    *,
-    stdout: TextIO,
-    stderr: TextIO,
-) -> int:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not os.access(home.manifest_path, os.R_OK) or not os.access(home.keys_path, os.R_OK):
         raise V2Error(
             "steward_unavailable",
@@ -142,7 +156,7 @@ def _run_mode_b(
                 search_index = V2SearchIndex(home, config=config, ephemeral=True)
             else:
                 search_index = V2SearchIndex(home, config=config)
-        rows, warnings = dispatch_request(
+        return dispatch_request(
             engine,
             mgr,
             config,
@@ -150,21 +164,44 @@ def _run_mode_b(
             broker_online=False,
             search_index=search_index,
         )
-        for warn in warnings:
-            extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
-            emit_stderr_warning(
-                str(warn.get("warning") or "warning"),
-                str(warn.get("message") or ""),
-                stream=stderr,
-                **extra,
-            )
-        for row in rows:
-            emit_jsonl(row, stdout)
-        return 0
     finally:
         if search_index is not None:
             search_index.close()
         engine.close()
+
+
+def execute_request(
+    home: V2Home,
+    request: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Execute one read-only v2 request via Mode A broker or Mode B fallback."""
+    rows: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    broker_rc = _try_broker(home, request, rows_out=rows, warnings_out=warnings)
+    if broker_rc is not None:
+        return rows, warnings
+    return _execute_mode_b(home, request)
+
+
+def _run_mode_b(
+    home: V2Home,
+    request: dict[str, Any],
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+) -> int:
+    rows, warnings = _execute_mode_b(home, request)
+    for warn in warnings:
+        extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
+        emit_stderr_warning(
+            str(warn.get("warning") or "warning"),
+            str(warn.get("message") or ""),
+            stream=stderr,
+            **extra,
+        )
+    for row in rows:
+        emit_jsonl(row, stdout)
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -1,17 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="2020" viewBox="0 0 1200 2020" role="img" aria-labelledby="title desc" lang="en">
-<title id="title">Inside Sightglass</title>
-<desc id="desc">The MCP bridge uses reader credentials to call the daemon's authenticated Unix socket. The daemon checks conversation policy and validates source evidence before admission. A read-only source provider connects the source to reader and resource services. Residency controls source-body lifetime independently of access policy; projection and lease state share window.db. Pending payloads replay until ACK. Resource discovery, acquisition and durable derivation use a private content-addressed store, with optional local speech transcription and fenced commits. Native keys stay in Mac Keychain. Local mode reads source directly; the optional Mac edge uses one bounded ordered spool and outgoing authenticated SSH to deliver finite evidence to the single Linux core, which owns WindowDB, reader ACK, processing and MCP. The candidate panel shows those ownership boundaries; the Mermaid model carries every internal edge. Link/context retrieval reads scoped canonical rows and rebuildable link/lexical indexes; an independent bounded worker publishes fenced batches. The optional semantic service keeps an encoded/queued/verified sidecar. Explicitly authorized text/query egress reaches Cloudflare BGE-M3 and Vectorize; returned candidates are re-admitted locally.</desc>
-<style>
-.title{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:46px;font-weight:300;fill:#172334;letter-spacing:-1px}
-.head{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:25px;font-weight:500;fill:#172334}
-.body{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:20px;font-weight:400;fill:#344859}
-.note{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:17px;font-weight:400;fill:#526573}
-.eyebrow{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:16px;letter-spacing:1.5px;fill:#526573}
-.route{fill:none;stroke:#526573;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
-.optional{fill:none;stroke:#526573;stroke-width:1.8;stroke-dasharray:5 5;stroke-linejoin:round}
-</style>
-
-<defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="860" viewBox="0 0 1280 860" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Sightglass v2 Architecture</title>
+  <desc id="desc">Single-machine macOS architecture. The resident Sightglass Steward holds read-only access to the WeChat container, private keys, and optional source-access bookmark lease, publishes APFS copy-on-write encrypted snapshots into db_snapshot, stores decoded attachments in a private SHA-256 CAS, maintains a local FTS5 and float16 dialogue-window index, and serves keyless queries over owner-only query.sock to the stateless sightglass CLI, sandboxed runners using --stage-dir, sightglass-ssh-readonly ForceCommand, and the optional 5-tool sightglass-mcp bridge. Owner shells can fall back to Mode B direct snapshot reading when Steward is offline.</desc>
+  <style>
+    .eyebrow{font-family:"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:15.5px;font-weight:500;letter-spacing:1.4px;fill:#526573}
+    .title{font-family:"Iowan Old Style","Palatino",Georgia,serif;font-size:38px;font-weight:400;fill:#172334;letter-spacing:-0.6px}
+    .subtitle{font-family:"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:18px;font-weight:400;fill:#344859}
+    .head{font-family:"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:21px;font-weight:500;fill:#172334}
+    .body{font-family:"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:18px;font-weight:400;fill:#344859}
+    .mono{font-family:"SFMono-Regular",Menlo,Consolas,monospace;font-size:20px;font-weight:600;fill:#172334}
+    .note{font-family:"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:15.5px;font-weight:400;fill:#526573}
+    .route{fill:none;stroke:#344859;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+    .opt{fill:none;stroke:#6E8898;stroke-width:1.8;stroke-dasharray:6 5;stroke-linecap:round;stroke-linejoin:round}
+  </style>
+  <defs>
     <linearGradient id="sg-pearl-left" x1="12" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
       <stop stop-color="#FFFDF8"/>
       <stop offset=".55" stop-color="#F6F2EA"/>
@@ -33,231 +34,151 @@
       <stop offset="1" stop-color="#B7C3CA"/>
     </linearGradient>
   </defs>
-<rect width="1200" height="2020" fill="#FFFDF8"/>
-<g id="header" data-readability-background="#FFFDF8">
-<text x="64" y="65" class="eyebrow" data-readability="supporting">SIGHTGLASS / ARCHITECTURE</text>
-<text x="62" y="124" class="title" data-readability="critical">A private window. A clear boundary.</text>
-<text x="64" y="169" class="body">Native source stays on Mac. One core owns admitted state and reader ACK.</text>
-<g fill="none" transform="translate(1030 40) scale(.8)">
 
-  <path d="M24.6 20.7 62.3 18.3C61.5 30.7 58.4 40.3 54.8 48.9 50.7 58.7 50.8 67.8 55.3 77.5 59.4 86.3 62.6 97 63 109.1L25.9 110.3C18.5 110.8 13.6 105.6 13.6 98.1V33C13.6 25.6 17.5 21.3 24.6 20.7Z" fill="url(#sg-pearl-left)" stroke="#172334" stroke-width="2.15" stroke-linejoin="round"/>
-  <path d="M65.8 17.2 102.2 19.7C109.8 20.3 114.4 25.5 114.4 33V96C114.4 103.6 109.4 108.5 101.9 109.1L65.4 111.2C66.8 99.6 69.6 89.3 72.5 80.6 76 70 75.4 60.7 70.9 51.6 67 43.6 64.7 32.5 65.8 17.2Z" fill="url(#sg-pearl-right)" stroke="#172334" stroke-width="2.15" stroke-linejoin="round"/>
+  <!-- Canvas background -->
+  <rect width="1280" height="860" fill="#FFFDF8"/>
 
-  <path d="M60.4 20.2C59.5 30.6 56.8 40.1 53.3 48.7 49 59 49.2 68.4 53.9 78.3 57.8 86.8 60.9 97.2 61.2 107.7L64 107.6C63.7 96.8 60.3 85.8 56.2 76.9 52 68 51.8 59.5 55.6 50.1 59.2 41.2 62 30.9 62.7 19.9Z" fill="url(#sg-blue-cut)"/>
-  <path d="M67.5 19.1C66.7 32.3 68.8 42.4 72.4 50.5 76.9 60.4 77.5 70.1 74 81 71.3 89.6 68.7 99 67.1 109.1L64.2 109.3C65.8 98.4 68.7 88.4 71.5 79.6 74.7 69.8 74.1 61.2 70.1 52.2 66.4 43.8 64.6 33.1 65.5 19Z" fill="url(#sg-silver-cut)" opacity=".94"/>
+  <!-- Structural regions and panels (drawn before connectors and text) -->
+  <g id="regions">
+    <path d="M48 156H1232" stroke="#D6DCDE" stroke-width="1.2"/>
+    <path d="M48 806H1232" stroke="#D6DCDE" stroke-width="1.2"/>
 
-  <path d="M25.8 23.7 56.8 21.6" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity=".84"/>
-  <path d="M70.3 20.8 101.7 22.7" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity=".8"/>
-  <path d="M16.9 35.1V96.5C16.9 102.4 20.5 106.4 26.3 106.1L57.5 105.1" stroke="#A8B6C0" stroke-width=".75" stroke-linecap="round" opacity=".28"/>
-  <path d="M111.2 35.3V95.7C111.2 101.4 107.5 105.4 101.7 105.8L70.8 107.6" stroke="#98A8B4" stroke-width=".75" stroke-linecap="round" opacity=".25"/>
-</g>
-<path d="M64 202H1136" stroke="#D9DEDE"/>
-</g>
-<g id="daemon-region"><rect x="396" y="385" width="756" height="594" rx="18" fill="#F6F2EA" stroke="#D9DEDE"/>
-<text x="428" y="416" class="eyebrow" data-readability="supporting">SIGHTGLASSD CORE / LOCAL MAC OR CANDIDATE LINUX</text>
-</g>
-<g id="private-state-region"><path d="M64 1068H1136" stroke="#D9DEDE"/>
-<text x="64" y="1100" class="eyebrow" data-readability="supporting">ONE CORE-OWNED PRIVATE STATE NAMESPACE</text>
-</g>
-<path d="M446 552H752C740 580 738 614 752 665H446Q428 665 428 647V570Q428 552 446 552Z" fill="#FFFDF8" stroke="#D9DEDE"/>
-<path d="M826 552H1104Q1122 552 1122 570V647Q1122 665 1104 665H826C839 626 839 591 826 552Z" fill="#FFFDF8" stroke="#D9DEDE"/>
-<path d="M752 556C741 585 741 623 752 661" stroke="#C3DAE3" fill="none" stroke-width="3"/>
-<path d="M826 556C837 590 837 626 826 661" stroke="#D8E2E6" fill="none" stroke-width="3"/>
-<g id="routes">
-<path class="route" d="M744 650V867H590V875"/>
-<path class="route" d="M590 966V1130"/>
-<path class="route" d="M586 973L590 966L594 973"/>
-<path class="route" d="M1118 966V1095H744V1130"/>
-<path class="route" d="M740 1123L744 1130L748 1123"/>
-<path class="route" d="M1114 973L1118 966L1122 973"/>
-<path class="route" d="M321 274H428"/>
-<path class="route" d="M421 270L428 274L421 278"/>
-<path class="route" d="M591 321V440"/>
-<path class="route" d="M587 433L591 440L595 433"/>
-<path class="route" d="M1000 321V440"/>
-<path class="route" d="M996 433L1000 440L1004 433"/>
-<path class="route" d="M590 516V552"/>
-<path class="route" d="M586 545L590 552L594 545"/>
-<path class="route" d="M586 523L590 516L594 523"/>
-<path class="route" d="M752 609H826"/>
-<path class="route" d="M819 605L826 609L819 613"/>
-<path class="route" d="M325 767H363Q371 753 379 767H428"/>
-<path class="route" d="M421 763L428 767L421 771"/>
-<path class="route" d="M332 763L325 767L332 771"/>
-<path class="route" d="M590 715V665"/>
-<path class="route" d="M586 672L590 665L594 672"/>
-<path class="route" d="M752 771H790V641H826"/>
-<path class="route" d="M819 637L826 641L819 645"/>
-<path class="optional" d="M1000 665V715"/>
-<path class="route" d="M996 708L1000 715L1004 708"/>
-<path class="route" d="M428 640H371V1168H324"/>
-<path class="route" d="M331 1164L324 1168L331 1172"/>
-<path class="route" d="M421 636L428 640L421 644"/>
-<path class="route" d="M705 665V681H769V1022H590V1130"/>
-<path class="route" d="M586 1123L590 1130L594 1123"/>
-<path class="route" d="M701 672L705 665L709 672"/>
-<path class="route" d="M1000 840H1130V1026H814V1108H706V1130"/>
-<path class="route" d="M702 1123L706 1130L710 1123"/>
-<path class="route" d="M1122 608H1140V1041H1000V1130"/>
-<path class="route" d="M996 1123L1000 1130L1004 1123"/>
-<path class="route" d="M1129 604L1122 608L1129 612"/>
-</g>
-<g id="CLIENT" data-readability-background="#FFFDF8">
-<text x="64" y="266" class="head" data-readability="critical">MCP client</text>
-<text x="64" y="298" class="body">Requested context only</text>
-</g>
-<g id="BRIDGE" data-readability-background="#FFFDF8">
-<text x="444" y="266" class="head" data-readability="critical">Local stdio bridge</text>
-<text x="444" y="298" class="body">13 tools · reader credential</text>
-</g>
-<g id="OPERATOR" data-readability-background="#FFFDF8">
-<text x="880" y="266" class="head" data-readability="critical">sightglassctl</text>
-<text x="880" y="298" class="body">Operator credential</text>
-</g>
-<path d="M64 324H324M444 324H752M880 324H1136" stroke="#D9DEDE"/>
-<g id="KC" data-readability-background="#FFFDF8">
-<text x="64" y="432" class="head" data-readability="critical">Host secret store</text>
-<text x="64" y="464" class="body">Bridge → reader token</text>
-<text x="64" y="491" class="body">CLI → operator token</text>
-<text x="64" y="518" class="body">Mac → native DB / image keys</text>
-<text x="64" y="545" class="body">Semantic → CF token (opt-in)</text>
-</g>
-<text x="64" y="582" class="note" data-readability="supporting">Keychain / Linux private files.</text>
-<text x="64" y="608" class="note" data-readability="supporting">Paths and keys stay private.</text>
-<g id="AUTH" data-readability-background="#E7EFF1"><rect x="428" y="440" width="694" height="76" rx="9" fill="#E7EFF1"/>
-<text x="448" y="469" class="head" data-readability="critical">Authenticated Unix socket</text>
-<text x="448" y="499" class="body">Same UID + token hash · reader / operator roles</text>
-</g>
-<g id="READER" data-readability-background="#FFFDF8">
-<text x="448" y="583" class="head" data-readability="critical">Reader service</text>
-<text x="448" y="615" class="body">Access · residency · identity</text>
-<text x="448" y="642" class="body">Search tokens · cursors · jobs</text>
-</g>
-<g id="RESOURCE" data-readability-background="#FFFDF8">
-<text x="850" y="583" class="head" data-readability="critical">Resource service</text>
-<text x="850" y="615" class="body">Catalog · acquire · derive</text>
-<text x="850" y="642" class="body">Message-bound resource_id</text>
-</g>
-<g id="SRC" data-readability-background="#FFFDF8">
-<text x="64" y="739" class="head" data-readability="critical">Source authority</text>
-<text x="64" y="771" class="body">WeChat DB + WAL / files</text>
-<text x="64" y="798" class="body">or synthetic fixtures</text>
-<text x="64" y="825" class="body">Read-only · untrusted</text>
-</g>
-<g id="PROVIDER" data-readability-background="#FFFDF8">
-<text x="448" y="747" class="head" data-readability="critical">Source provider</text>
-<text x="448" y="779" class="body">Evidence, never policy</text>
-<text x="448" y="806" class="body">Validate the snapshot</text>
-<text x="448" y="833" class="body">before admission commits</text>
-</g>
-<g id="VOICE" data-readability-background="#FFFDF8">
-<text x="850" y="747" class="head" data-readability="critical">Optional local voice</text>
-<text x="850" y="779" class="body">Capture → SILK decode</text>
-<text x="850" y="806" class="body">→ Apple / isolated whisper.cpp</text>
-<text x="850" y="833" class="body">→ fenced transcript commit</text>
-</g>
-<g id="RETRIEVAL" data-readability-background="#F6F2EA">
-<text x="448" y="894" class="head" data-readability="critical">Retrieval service</text>
-<text x="448" y="925" class="body">Links + lexical + opt-in recall</text>
-<text x="448" y="952" class="body">Context evidence · no ACK</text>
-</g>
-<g id="INDEX_WORKER" data-readability-background="#F6F2EA">
-<text x="850" y="894" class="head" data-readability="critical">Derived indexes</text>
-<text x="850" y="925" class="body">Worker → links + FTS5</text>
-<text x="850" y="952" class="body">Fenced · pressure pause</text>
-</g>
-<g id="SPOOL" data-readability-background="#FFFDF8">
-<text x="64" y="1157" class="head" data-readability="critical">Delivery spool</text>
-<text x="64" y="1189" class="body">Immutable payloads</text>
-<text x="64" y="1216" class="body">Replay until ACK</text>
-</g>
-<g id="WINDOW" data-readability-background="#FFFDF8">
-<text x="444" y="1157" class="head" data-readability="critical">window.db</text>
-<text x="444" y="1189" class="body">Projection · leases · reader state</text>
-<text x="444" y="1216" class="body">Links + FTS5 · bindings · jobs</text>
-</g>
-<g id="CACHE" data-readability-background="#FFFDF8">
-<text x="850" y="1157" class="head" data-readability="critical">Object store</text>
-<text x="850" y="1189" class="body">Content-addressed bytes</text>
-<text x="850" y="1216" class="body">Verified cache + outputs</text>
-</g>
-<g id="edge-labels" data-readability-background="#FFFDF8">
-<text x="337" y="258" class="note" data-readability="supporting">MCP</text>
-<text x="604" y="360" class="note" data-readability="supporting">reader IPC</text>
-<text x="995" y="360" class="note" data-readability="supporting">operator IPC</text>
-<text x="759" y="596" class="note" data-readability="supporting">ID</text>
-<text x="331" y="751" class="note" data-readability="supporting">local</text>
-<text x="600" y="712" class="note" data-readability="supporting">verified evidence</text>
-<text x="1014" y="695" class="note" data-readability="supporting">original</text>
-<text x="794" y="709" class="note" data-readability="supporting">bytes</text>
-<text x="64" y="898" class="note" data-readability="supporting">Materialize once. Replay until ACK.</text>
-<text x="610" y="1004" class="note" data-readability="supporting">admit / project</text>
-<text x="825" y="1052" class="note" data-readability="supporting">transcript</text>
-<text x="970" y="1030" class="note" data-readability="supporting">verified bytes</text>
-</g>
-<text x="64" y="1254" class="note" data-readability="supporting">Replica reads report partial resident coverage. Fresh reads require complete bounded source proof.</text>
-<path d="M64 1280H1136" stroke="#D9DEDE"/>
-<text x="64" y="1313" class="eyebrow">OPTIONAL SEMANTIC / DISABLED BY DEFAULT</text>
-<rect x="64" y="1334" width="714" height="151" rx="12" fill="#F6F2EA" stroke="#D9DEDE"/>
-<path d="M810 1334V1485" stroke="#8FA8B7" stroke-dasharray="5 5"/>
-<g id="SEMANTIC_DB">
-<text x="84" y="1370" class="head">Private sidecar</text>
-<text x="84" y="1404" class="body">Encoded → queued → verified</text>
-<text x="84" y="1434" class="body">Rebuildable manifest</text>
-<text x="84" y="1461" class="note">Canonical truth stays in window.db</text>
-</g>
-<g id="SEMANTIC">
-<text x="464" y="1370" class="head">Semantic service</text>
-<text x="464" y="1404" class="body">Version + policy admission</text>
-<text x="464" y="1434" class="body">Independent bounded worker</text>
-<text x="464" y="1461" class="note">Focus → retrieval RRF</text>
-</g>
-<g id="CF">
-<text x="850" y="1370" class="head">Cloudflare</text>
-<text x="850" y="1404" class="body">BGE-M3 · Vectorize</text>
-<text x="850" y="1434" class="body">Explicit text / query egress</text>
-<text x="850" y="1461" class="note">Candidates need local admission</text>
-</g>
-<path class="optional" d="M418 1418H448M440 1414L448 1418L440 1422M426 1414L418 1418L426 1422"/>
-<path class="optional" d="M752 1345H850M842 1341L850 1345L842 1349M760 1341L752 1345L760 1349"/>
-<text x="64" y="1514" class="note">Only configured account/conversations ∩ current policy may cross; no source writes or implicit URL fetch.</text>
-<path d="M64 1546H1136" stroke="#D9DEDE"/>
-<text x="64" y="1580" class="eyebrow">REMOTE CAPTURE / CANDIDATE — PRODUCTION CUTOVER NOT YET VERIFIED</text>
-<g id="edge-region">
-<rect x="64" y="1600" width="430" height="354" rx="12" fill="#F6F2EA" stroke="#D9DEDE"/>
-<text x="84" y="1632" class="eyebrow">MAC NATIVE EDGE / NO WINDOW.DB</text>
-</g>
-<g id="EDGE_KC">
-<text x="84" y="1663" class="note">Mac Keychain → native DB / image keys</text>
-</g>
-<g id="EDGE">
-<text x="84" y="1710" class="head">Finite capture executor</text>
-<text x="84" y="1745" class="body">200 messages · 4 MiB metadata</text>
-<text x="84" y="1774" class="body">32 MiB resource · native v6</text>
-<text x="84" y="1805" class="note">Read-only source above; no arbitrary RPC.</text>
-</g>
-<path class="route" d="M280 1820V1850M276 1843L280 1850L284 1843"/>
-<g id="EDGE_SPOOL">
-<text x="84" y="1880" class="head">One pending capture</text>
-<text x="84" y="1914" class="body">64 MiB spool · restart replay</text>
-<text x="84" y="1939" class="note">Release only after durable core ACK.</text>
-</g>
-<g id="CAPTURE_BROKER">
-<rect x="690" y="1600" width="446" height="354" rx="12" fill="#E7EFF1" stroke="#D9DEDE"/>
-<text x="710" y="1632" class="eyebrow">INSIDE THE LINUX CORE ABOVE</text>
-<text x="710" y="1710" class="head">Core capture broker</text>
-<text x="710" y="1745" class="body">Plan → sealed provider evidence</text>
-<text x="710" y="1774" class="body">Admission + reader ACK + outcome</text>
-<text x="710" y="1805" class="note">One WindowDB writer transaction.</text>
-<text x="710" y="1880" class="head">Mac offline</text>
-<text x="710" y="1914" class="body">Resident reads + exact updates ACK</text>
-<text x="710" y="1939" class="note">Fresh source work remains unavailable.</text>
-</g>
-<path class="route" d="M494 1756H690M683 1752L690 1756L683 1760"/>
-<text x="514" y="1709" class="note">Outgoing SSH</text>
-<text x="514" y="1734" class="note">Generation pinned</text>
-<path class="route" d="M690 1820H494M501 1816L494 1820L501 1824"/>
-<text x="514" y="1854" class="note">Transport ACK</text>
-<text x="514" y="1879" class="note">after core commit</text>
-<text x="64" y="1992" class="note">Host / namespace / credential activation fences apply. Actual old entry-point revocation is a cutover gate.</text>
+    <!-- Column 1: macOS Source Authority -->
+    <rect x="48" y="256" width="268" height="212" rx="10" fill="#FBF8F2" stroke="#D6DCDE" stroke-width="1.3"/>
+    <rect x="48" y="502" width="268" height="142" rx="10" fill="#FBF8F2" stroke="#D6DCDE" stroke-width="1.3"/>
+    <rect x="48" y="668" width="268" height="106" rx="10" fill="#FBF8F2" stroke="#C3DAE3" stroke-width="1.3" stroke-dasharray="6 4"/>
+
+    <!-- Column 2: Resident Steward & Private Home -->
+    <rect x="408" y="220" width="464" height="554" rx="14" fill="#F6F2EA" stroke="#C9D2D6" stroke-width="1.4"/>
+    <rect x="432" y="272" width="416" height="144" rx="10" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.2"/>
+    <rect x="432" y="438" width="416" height="82" rx="10" fill="#E8F0F3" stroke="#9FB6C3" stroke-width="1.3"/>
+    <rect x="432" y="544" width="416" height="62" rx="8" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.1"/>
+    <rect x="432" y="618" width="416" height="62" rx="8" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.1"/>
+    <rect x="432" y="692" width="416" height="62" rx="8" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.1"/>
+
+    <!-- Column 3: Stateless Consumers -->
+    <rect x="964" y="272" width="268" height="102" rx="10" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.3"/>
+    <rect x="964" y="398" width="268" height="102" rx="10" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.3"/>
+    <rect x="964" y="524" width="268" height="102" rx="10" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.3"/>
+    <rect x="964" y="650" width="268" height="102" rx="10" fill="#FFFDF8" stroke="#D6DCDE" stroke-width="1.3"/>
+  </g>
+
+  <!-- Routes (strictly inside dedicated gutters, zero text crossings) -->
+  <g id="routes">
+    <!-- Gutter 1: Source -> Steward -->
+    <path class="route" d="M316 344H408"/>
+    <path class="route" d="M399 339L408 344L399 349"/>
+    <path class="route" d="M316 573H408"/>
+    <path class="route" d="M399 568L408 573L399 578"/>
+    <path class="opt" d="M316 721H408"/>
+    <path class="opt" d="M399 716L408 721L399 726"/>
+
+    <!-- Internal vertical handoff: Steward Engine -> query.sock -->
+    <path class="route" d="M640 416V438"/>
+    <path class="route" d="M635 430L640 438L645 430"/>
+
+    <!-- Gutter 2: query.sock orthogonal distribution bus -> Consumers -->
+    <path class="route" d="M848 479H918"/>
+    <path class="route" d="M918 323V701"/>
+    <path class="route" d="M918 323H964"/>
+    <path class="route" d="M955 318L964 323L955 328"/>
+    <path class="route" d="M918 449H964"/>
+    <path class="route" d="M955 444L964 449L955 454"/>
+    <path class="route" d="M918 575H964"/>
+    <path class="route" d="M955 570L964 575L955 580"/>
+    <path class="route" d="M918 701H964"/>
+    <path class="route" d="M955 696L964 701L955 706"/>
+
+    <!-- Top corridor: Mode B direct snapshot fallback (Steward offline, owner shell only) -->
+    <path class="opt" d="M640 220V192H1098V272"/>
+    <path class="opt" d="M1093 263L1098 272L1103 263"/>
+    <rect x="652" y="176" width="432" height="28" rx="4" fill="#FFFDF8"/>
+  </g>
+
+  <!-- Header -->
+  <g id="header" data-readability-background="#FFFDF8">
+    <text x="48" y="58" class="eyebrow" data-readability="supporting">SIGHTGLASS V2 / LOCAL-FIRST ARCHITECTURE</text>
+    <text x="48" y="106" class="title" data-readability="critical">One macOS steward. Keyless everywhere else.</text>
+    <text x="48" y="138" class="subtitle" data-readability="body">Read-only APFS snapshots, private CAS, and dialogue-window hybrid retrieval on one machine.</text>
+    <g fill="none" transform="translate(1152 38) scale(0.62)">
+      <path d="M24.6 20.7 62.3 18.3C61.5 30.7 58.4 40.3 54.8 48.9 50.7 58.7 50.8 67.8 55.3 77.5 59.4 86.3 62.6 97 63 109.1L25.9 110.3C18.5 110.8 13.6 105.6 13.6 98.1V33C13.6 25.6 17.5 21.3 24.6 20.7Z" fill="url(#sg-pearl-left)" stroke="#172334" stroke-width="2.15" stroke-linejoin="round"/>
+      <path d="M65.8 17.2 102.2 19.7C109.8 20.3 114.4 25.5 114.4 33V96C114.4 103.6 109.4 108.5 101.9 109.1L65.4 111.2C66.8 99.6 69.6 89.3 72.5 80.6 76 70 75.4 60.7 70.9 51.6 67 43.6 64.7 32.5 65.8 17.2Z" fill="url(#sg-pearl-right)" stroke="#172334" stroke-width="2.15" stroke-linejoin="round"/>
+      <path d="M60.4 20.2C59.5 30.6 56.8 40.1 53.3 48.7 49 59 49.2 68.4 53.9 78.3 57.8 86.8 60.9 97.2 61.2 107.7L64 107.6C63.7 96.8 60.3 85.8 56.2 76.9 52 68 51.8 59.5 55.6 50.1 59.2 41.2 62 30.9 62.7 19.9Z" fill="url(#sg-blue-cut)"/>
+      <path d="M67.5 19.1C66.7 32.3 68.8 42.4 72.4 50.5 76.9 60.4 77.5 70.1 74 81 71.3 89.6 68.7 99 67.1 109.1L64.2 109.3C65.8 98.4 68.7 88.4 71.5 79.6 74.7 69.8 74.1 61.2 70.1 52.2 66.4 43.8 64.6 33.1 65.5 19Z" fill="url(#sg-silver-cut)" opacity=".94"/>
+      <path d="M25.8 23.7 56.8 21.6" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity=".84"/>
+      <path d="M70.3 20.8 101.7 22.7" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity=".8"/>
+    </g>
+  </g>
+
+  <!-- Column 1 Labels -->
+  <g id="source-labels" data-readability-background="#FBF8F2">
+    <text x="68" y="294" class="head" data-readability="critical">WeChat Container</text>
+    <text x="68" y="324" class="body">macOS TCC · mode=ro</text>
+    <text x="68" y="356" class="note" data-readability="supporting">contact / session / message_*.db</text>
+    <text x="68" y="382" class="note" data-readability="supporting">-wal companions (never -shm)</text>
+    <text x="68" y="408" class="note" data-readability="supporting">msg/attach · msg/file · media_*.db</text>
+    <text x="68" y="440" class="note" data-readability="supporting">Zero writes · zero injection</text>
+
+    <text x="68" y="540" class="head" data-readability="critical">Private Key Store</text>
+    <text x="68" y="572" class="body">keys.json (0600) / Keychain</text>
+    <text x="68" y="602" class="note" data-readability="supporting">DB keys + image_aes_key</text>
+    <text x="68" y="626" class="note" data-readability="supporting">Never in argv or manifest</text>
+
+    <text x="68" y="704" class="head" data-readability="critical">Source Access Lease</text>
+    <text x="68" y="734" class="body">Optional bookmark helper</text>
+    <text x="68" y="758" class="note" data-readability="supporting">SightglassSourceAccess.app</text>
+  </g>
+
+  <!-- Column 2 Labels -->
+  <g id="steward-header" data-readability-background="#F6F2EA">
+    <text x="432" y="251" class="eyebrow" data-readability="supporting">RESIDENT STEWARD · $SIGHTGLASS_HOME</text>
+  </g>
+  <g id="steward-engine" data-readability-background="#FFFDF8">
+    <text x="454" y="308" class="head" data-readability="critical">Sightglass Steward</text>
+    <text x="454" y="338" class="body">APFS cp -c · CLONEID check · RENAME_SWAP</text>
+    <text x="454" y="366" class="body">Page-1 HMAC · v6.r2 Name2Id attribution</text>
+    <text x="454" y="394" class="note" data-readability="supporting">V2 .dat decode · PDF/GB18030 · SpeechAnalyzer SILK</text>
+  </g>
+  <g id="query-sock" data-readability-background="#E8F0F3">
+    <text x="450" y="472" class="mono" data-readability="critical">query.sock (0600 · Mode A)</text>
+    <text x="450" y="503" class="body">Keyless same-UID broker · zero key egress</text>
+  </g>
+  <g id="steward-stores" data-readability-background="#FFFDF8">
+    <text x="450" y="582" class="mono" data-readability="critical">db_snapshot/</text>
+    <text x="614" y="582" class="body">Encrypted CoW + -wal</text>
+
+    <text x="450" y="656" class="mono" data-readability="critical">cas/</text>
+    <text x="614" y="656" class="body">SHA-256 · transcripts</text>
+
+    <text x="450" y="730" class="mono" data-readability="critical">index/</text>
+    <text x="614" y="730" class="body">FTS5 + float16 vectors</text>
+  </g>
+
+  <!-- Column 3 Labels -->
+  <g id="consumers" data-readability-background="#FFFDF8">
+    <text x="984" y="308" class="head" data-readability="critical">sightglass CLI</text>
+    <text x="984" y="336" class="body">Stateless JSONL stream</text>
+    <text x="984" y="360" class="note" data-readability="supporting">sessions · read · search · resource</text>
+
+    <text x="984" y="434" class="head" data-readability="critical">Sandboxed Runner</text>
+    <text x="984" y="462" class="body">No keys · no DB access</text>
+    <text x="984" y="486" class="note" data-readability="supporting">Delivers via --stage-dir (0400)</text>
+
+    <text x="984" y="560" class="head" data-readability="critical">SSH ForceCommand</text>
+    <text x="984" y="588" class="body">sightglass-ssh-readonly</text>
+    <text x="984" y="612" class="note" data-readability="supporting">Pinned ACL · meta/text views only</text>
+
+    <text x="984" y="686" class="head" data-readability="critical">Thin MCP Bridge</text>
+    <text x="984" y="714" class="body">sightglass-mcp (&lt; 200 LOC)</text>
+    <text x="984" y="738" class="note" data-readability="supporting">5 stateless tools · zero SQL</text>
+  </g>
+
+  <!-- Route Labels & Footer -->
+  <g id="edge-labels" data-readability-background="#FFFDF8">
+    <text x="362" y="334" text-anchor="middle" class="note" data-readability="supporting">cp -c</text>
+    <text x="362" y="563" text-anchor="middle" class="note" data-readability="supporting">in-mem</text>
+    <text x="362" y="711" text-anchor="middle" class="note" data-readability="supporting">lease</text>
+    <text x="868" y="197" text-anchor="middle" class="note" data-readability="supporting">Mode B fallback (owner shell · flock + 0700 temp decrypt)</text>
+    <text x="48" y="836" class="note" data-readability="supporting">Single-machine truth: no VPS window.db replica, no EdgeSpool, default URL redaction, Tier 1 local vectors by default, zero URL fetch.</text>
+  </g>
 </svg>

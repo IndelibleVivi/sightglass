@@ -1,7 +1,11 @@
 {
-  "name": "Sightglass / pearl glass",
+  "name": "Sightglass v2 / porcelain & pearl glass",
   "source": "Original Sightglass plugin icon, version 1.0.0",
   "colors": {
+    "canvas": "#FFFDF8",
+    "surfaceWarm": "#F6F2EA",
+    "surfaceMist": "#E8F0F3",
+    "bannerRight": "#EAF1F4",
     "outline": "#172334",
     "pearlLight": "#FFFDF8",
     "pearlMid": "#F6F2EA",
@@ -10,12 +14,12 @@
     "deepMist": "#8FA8B7",
     "body": "#344859",
     "supporting": "#526573",
-    "rule": "#D9DEDE"
+    "rule": "#D6DCDE"
   },
   "typography": {
-    "display": "Helvetica Neue, Helvetica, Arial, sans-serif",
-    "body": "Helvetica Neue, Helvetica, Arial, sans-serif",
-    "identifier": "SFMono-Regular, Consolas, monospace"
+    "display": "Iowan Old Style, Palatino, Georgia, serif",
+    "body": "Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif",
+    "identifier": "SFMono-Regular, Menlo, Consolas, monospace"
   },
   "geometry": {
     "baseUnit": 8,
@@ -24,21 +28,17 @@
     "markBackground": "Transparent; no enclosing tile unless required by the host"
   },
   "banner": {
-    "format": "Raster PNG, 2172 × 724, 3:1",
-    "displayType": "Generated editorial serif title and smaller italic caption emphasis, rasterized in the artwork",
-    "supportingType": "Generated sans-serif lettering, rasterized in the artwork",
-    "materials": ["Matte pearl/ivory fills", "Mist-blue inner cut edges", "Quiet mist-blue background"],
-    "composition": "Ink-navy title field at left; nearly flat original two-leaf silhouette at right; an ivory caption plate crosses the seam toward the mark",
-    "caption": "Tagline breaks after the comma; italic in view. is subordinate to the masthead; metadata sits below one fine divider; all copy shares one left axis",
-    "light": "Subtle smooth tonal shading inside the leaves; no glass-card layers, reflective floor or caustic light",
-    "frame": "Fine inset rule spans both fields; the caption plate is attached to the left frame edge"
+    "source": "banner.svg",
+    "raster": "banner.png (2172 x 724, 3:1)",
+    "composition": "Daytime porcelain left title field, fine inset frame, soft mist-blue right field carrying the exact pearl-glass two-leaf aperture mark"
   },
   "diagrams": {
-    "flow": "Named directed lines; opposite flows may share one bidirectional route",
-    "optional": "Dashed line, explicitly labeled optional",
-    "ownership": "Named region with a visible boundary"
+    "flow": "Solid orthogonal route inside dedicated gutters (zero label crossings)",
+    "optional": "Dashed route for optional source-access lease and owner-shell Mode B fallback",
+    "ownership": "Named enclosure for ~/.sightglass and resident Steward"
   },
   "assets": {
+    "bannerSource": "banner.svg",
     "banner": "banner.png",
     "mark": "mark.svg",
     "architecture": "architecture.svg",

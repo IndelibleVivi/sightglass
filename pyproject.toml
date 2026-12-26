@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sightglass"
-version = "0.1.0.dev1"
-description = "Local-first, read-only, coverage-aware WeChat reading service"
+version = "2.0.0.dev0"
+description = "Local-first, read-only WeChat snapshot steward, keyless CLI, and dialogue-window hybrid IR"
 readme = "README.md"
 license = "AGPL-3.0-only AND CC-BY-NC-SA-4.0"
 license-files = ["LICENSE", "LICENSE-DOCUMENTATION.md", "LICENSING.md", "NOTICE.md", "docs/WGO-REUSE-MAP.md"]
@@ -39,10 +39,8 @@ Issues = "https://github.com/IndelibleVivi/sightglass/issues"
 
 [project.scripts]
 sightglass = "sightglass.v2.cli:main"
-sightglassd = "sightglass.runtime.daemon:main"
-sightglass-mcp = "sightglass.mcp.server:main"
-sightglassctl = "sightglass.cli:main"
-sightglass-pair = "sightglass.runtime.paired:main"
+sightglass-ssh-readonly = "sightglass.v2.ssh_readonly:main"
+sightglass-mcp = "sightglass.v2.mcp:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
