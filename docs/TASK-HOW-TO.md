@@ -7,13 +7,13 @@ This guide is designed to be pasted into—or referenced from—any fresh local 
 **中文：**
 
 ```text
-用本机 `$HOME/.local/bin/sightglass`（stdout 为 UTF-8 JSONL）读取微信记录；若沙盒拦截 `$HOME/.sightglass` 目录元数据，补上 `SIGHTGLASS_SOCKET="$HOME/.sightglass/query.sock"`。看图或文件时用 `--stage-dir <当前任务可写的绝对临时目录>` 拿 `0400` 只读副本，语音/PDF/文本先试 `--view text`。不要读取 `~/.sightglass/keys.json` 或微信容器目录。
+用本机 `<account_home>/.local/bin/sightglass`（stdout 为 UTF-8 JSONL）读取微信记录；若沙盒挂载了 `~` 但把 `$HOME` 指到隔离目录，只要未显式传 `--home` / `SIGHTGLASS_HOME`，CLI 会自动按当前 UID 账户目录（`pwd.getpwuid`）找到 `<account_home>/.sightglass/query.sock`（`SIGHTGLASS_SOCKET` 仍可作为显式覆盖）。看图或文件时用 `--stage-dir <当前任务可写的绝对临时目录>` 拿 `0400` 只读副本，语音/PDF/文本先试 `--view text`。不要读取 `~/.sightglass/keys.json` 或微信容器目录。
 ```
 
 **English:**
 
 ```text
-Read WeChat via `$HOME/.local/bin/sightglass` (UTF-8 JSONL on stdout). If the sandbox denies metadata access to `$HOME/.sightglass`, set `SIGHTGLASS_SOCKET="$HOME/.sightglass/query.sock"`. Stage images or PDFs into a task-writable absolute temp directory with `--stage-dir <dir>` (`0400` read-only copies), and use `--view text` first for voice transcripts, PDFs, and text files. Never read `~/.sightglass/keys.json` or the WeChat container.
+Read WeChat via `<account_home>/.local/bin/sightglass` (UTF-8 JSONL on stdout). In sandboxes that mount `~` while overriding `$HOME` and blocking `~/Library`, omitting `--home` / `SIGHTGLASS_HOME` lets the CLI automatically discover `<account_home>/.sightglass/query.sock` via the process UID (`pwd.getpwuid`); `SIGHTGLASS_SOCKET` remains available as an explicit override. Stage images or PDFs into a task-writable absolute temp directory with `--stage-dir <dir>` (`0400` read-only copies), and use `--view text` first for voice transcripts, PDFs, and text files. Never read `~/.sightglass/keys.json` or the WeChat container.
 ```
 
 ## 2. Plain-language workflow / 常用连招

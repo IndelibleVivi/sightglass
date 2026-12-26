@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import V2_VERSION
-from .config import KeyStore, V2Home, load_v2_config
+from .config import KeyStore, V2Home, load_v2_config, passwd_socket_path
 from .engine import V2Engine
 from .errors import V2Error, emit_jsonl, emit_stderr_error, emit_stderr_warning
 from .resources import V2ResourceManager
@@ -29,15 +29,24 @@ def _try_broker(
     warnings_out: list[dict[str, Any]] | None = None,
 ) -> int | None:
     """Return exit code if Steward query.sock handled the call, or None if offline."""
-    sock_path = home.socket_path
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        op = request.get("op")
-        timeout = 600.0 if op == "index" else (300.0 if op in {"resource", "search"} else 60.0)
-        client.settimeout(timeout)
-        client.connect(str(sock_path))
-    except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
-        client.close()
+    candidates: list[Path] = [home.socket_path]
+    if not home.explicit and not os.environ.get("SIGHTGLASS_SOCKET"):
+        pw_sock = passwd_socket_path()
+        if pw_sock is not None and pw_sock != home.socket_path:
+            candidates.append(pw_sock)
+    op = request.get("op")
+    timeout = 600.0 if op == "index" else (300.0 if op in {"resource", "search"} else 60.0)
+    client: socket.socket | None = None
+    for sock_path in candidates:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+            client = sock
+            break
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
+            sock.close()
+    if client is None:
         return None
     try:
         payload = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode(

@@ -95,18 +95,32 @@ def atomic_write_private(path: Path, payload: bytes, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
+def passwd_socket_path() -> Path | None:
+    """Return the current UID account's default query.sock without calling stat/resolve."""
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
+    except (ImportError, KeyError, AttributeError, OSError):
+        return None
+    if not pw_dir:
+        return None
+    return Path(pw_dir) / ".sightglass" / "query.sock"
+
+
 @dataclass(frozen=True)
 class V2Home:
     root: Path
+    explicit: bool = False
 
     @classmethod
     def resolve(cls, explicit: str | os.PathLike[str] | None = None) -> V2Home:
         if explicit is not None:
-            return cls(Path(explicit).expanduser().resolve())
+            return cls(Path(explicit).expanduser().resolve(), explicit=True)
         env = os.environ.get("SIGHTGLASS_HOME")
         if env:
-            return cls(Path(env).expanduser().resolve())
-        return cls((Path.home() / ".sightglass").resolve())
+            return cls(Path(env).expanduser().resolve(), explicit=True)
+        return cls((Path.home() / ".sightglass").resolve(), explicit=False)
 
     @property
     def config_path(self) -> Path:

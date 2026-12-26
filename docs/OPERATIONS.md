@@ -13,11 +13,11 @@ All private directories are `0700`; private files (`config.json`, `keys.json`, `
 
 ## Isolated non-editable wheel install (internal APFS)
 
-Install production runtimes on **internal APFS without spaces in the path** (for example `~/Library/Application Support/Sightglass/runtime/releases/v2-local-first`). External removable volumes containing spaces cause `uv` console-script wrappers (`#!/bin/sh`) to fail under macOS LaunchAgent TCC with exit `126`.
+Install production runtimes on **internal APFS without spaces in the path and outside `~/Library`** (for example `~/.local/share/sightglass/runtime/releases/v2-local-first`). External removable volumes containing spaces cause `uv` console-script wrappers (`#!/bin/sh`) to fail under macOS LaunchAgent TCC with exit `126`, while placing the venv under `~/Library` blocks sandboxed agent runners that mount `~` yet deny `~/Library`.
 
 ```bash
-RUNTIME_DIR="$HOME/Library/Application Support/Sightglass/runtime/releases/v2-local-first"
-mkdir -p "$RUNTIME_DIR" && chmod 700 "$RUNTIME_DIR"
+RUNTIME_DIR="$HOME/.local/share/sightglass/runtime/releases/v2-local-first"
+mkdir -p "$HOME/.local/share/sightglass" "$RUNTIME_DIR" && chmod 700 "$HOME/.local/share/sightglass" "$RUNTIME_DIR"
 uv build
 uv export --frozen --no-dev --no-default-groups --extra macos-wechat --extra voice --no-emit-project -o "$RUNTIME_DIR/requirements.txt"
 uv venv --python 3.13 "$RUNTIME_DIR/.venv"

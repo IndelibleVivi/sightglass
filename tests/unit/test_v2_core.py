@@ -395,6 +395,51 @@ class KeylessBrokerTests(unittest.TestCase):
                 finally:
                     svc.stop()
 
+    def test_overridden_home_env_falls_back_to_passwd_uid_socket(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-pwdir-") as tmp:
+            real_acct_home = Path(tmp) / "real-acct"
+            steward_home = V2Home(real_acct_home / ".sightglass")
+            steward_home.ensure_private_dirs()
+            agent_sandbox_home = Path(tmp) / "agent-home"
+            agent_sandbox_home.mkdir(mode=0o700)
+            svc = StewardService(
+                steward_home,
+                keys_override=KeyStore(db_keys={}),
+                config_override={"timezone": "Asia/Shanghai"},
+            )
+            fake_rows = [{"chat_id": "sgchat_pw", "name": "友人甲", "kind": "direct"}]
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"SIGHTGLASS_HOME", "SIGHTGLASS_SOCKET"}
+            }
+            clean_env["HOME"] = str(agent_sandbox_home)
+            with (
+                mock.patch.object(svc.engine, "sessions", return_value=(fake_rows, [])),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch(
+                    "sightglass.v2.cli.passwd_socket_path",
+                    return_value=steward_home.socket_path,
+                ),
+            ):
+                svc.start()
+                try:
+                    out_ok, err_ok = io.StringIO(), io.StringIO()
+                    rc_ok = run_cli(["sessions"], stdout=out_ok, stderr=err_ok)
+                    self.assertEqual(rc_ok, 0, err_ok.getvalue())
+                    self.assertEqual(json.loads(out_ok.getvalue().strip()), fake_rows[0])
+
+                    out_exp, err_exp = io.StringIO(), io.StringIO()
+                    rc_exp = run_cli(
+                        ["--home", str(agent_sandbox_home), "sessions"],
+                        stdout=out_exp,
+                        stderr=err_exp,
+                    )
+                    self.assertEqual(rc_exp, 2)
+                    self.assertEqual(json.loads(err_exp.getvalue())["error"], "steward_unavailable")
+                finally:
+                    svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
