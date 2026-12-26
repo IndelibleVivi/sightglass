@@ -14,7 +14,7 @@ Sightglass v2 是运行在 macOS 本机的只读微信底座：常驻 Steward �
 
 | 模式 | 通道 | 密钥与数据库边界 |
 | --- | --- | --- |
-| Mode A（默认） | `sightglass` → `$SIGHTGLASS_HOME/query.sock`（`0600`，同 UID） | 密钥与读取句柄仅在 Steward 进程内；调用方完全无密钥 |
+| Mode A（默认） | `sightglass` → `$SIGHTGLASS_HOME/query.sock` 或 `$SIGHTGLASS_SOCKET`（`0600`，同 UID） | 密钥与读取句柄仅在 Steward 进程内；调用方完全无密钥 |
 | Mode B（回退） | 本机 owner shell 在 `flock(LOCK_SH)` 下直读 `db_snapshot/` | 按需将目标分片懒解密至独占 `0700` 临时目录，退出或收到 `SIGTERM`/`SIGHUP` 时清理 |
 
 当 `query.sock` 离线且调用方无权读取 `keys.json`（如沙盒任务）时，CLI 直接返回 `{"error":"steward_unavailable",...}`（退出码 `2`），不猜不空返。Mode B 遇到未使用表中的 WCDB 重复溢出页导致 `sqlcipher_export` 失败时，会自动回退至先折叠 `-wal`、逐页校验 HMAC-SHA512 的 SQLCipher 4 AES-256-CBC 解密路径。

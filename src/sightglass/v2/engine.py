@@ -51,6 +51,9 @@ from .url_redaction import redact_text_urls
 _MSG_SHARD_RE = re.compile(r"^message/(?:biz_)?message_\d+\.db$")
 _MEDIA_SHARD_RE = re.compile(r"^message/media_\d+\.db$")
 _MSG_TABLE_RE = re.compile(r"^Msg_[0-9a-f]{32}$")
+_MIN_EPOCH_MS_SORTSEQ = 946_684_800_000
+_SORTSEQ_SLACK_MS = 3_600_000
+_SORTSEQ_LIMIT_PAD = 16
 _REQUIRED_MSG_COLS = frozenset(
     {
         "local_id",
@@ -136,6 +139,7 @@ class V2Engine:
             str, tuple[frozenset[str], dict[int, str], frozenset[str]]
         ] = {}
         self._cached_table_cols: dict[tuple[str, str], frozenset[str]] = {}
+        self._cached_sortseq_ms: dict[tuple[str, str], bool] = {}
         self._snapshot_lock_fd: int | None = None
         self._temp_dir: Path | None = None
         self._decrypted_paths: dict[str, Path] = {}
@@ -198,12 +202,20 @@ class V2Engine:
         self._cached_sessions = None
         self._cached_shard_meta.clear()
         self._cached_table_cols.clear()
+        self._cached_sortseq_ms.clear()
         self._cached_generation = None
 
     def invalidate_cache(self) -> None:
         """Close all cached read-only SQLCipher handles before snapshot RENAME_SWAP."""
         with self._lock:
             self._close_cached_locked()
+
+    @contextmanager
+    def swap_guard(self) -> Iterator[None]:
+        """Hold engine lock across cache close and atomic snapshot RENAME_SWAP."""
+        with self._lock:
+            self._close_cached_locked()
+            yield
 
     def _manifest(self) -> dict[str, Any]:
         manifest = load_manifest(self.home)
@@ -686,6 +698,53 @@ class V2Engine:
             self._cached_table_cols[key] = cols
         return cols
 
+    def _table_has_ms_sortseq_index(self, relative: str, table: str) -> bool:
+        key = (relative, table)
+        with self._lock:
+            cached = self._cached_sortseq_ms.get(key)
+            if cached is not None:
+                return cached
+        has_leading_idx = False
+        is_clean_ms = False
+        with self.open_shard(relative) as conn:
+            for idx_row in conn.execute(f"PRAGMA index_list([{table}])").fetchall():
+                if len(idx_row) > 4 and int(idx_row[4] or 0) != 0:
+                    continue
+                idx_name = str(idx_row[1]).replace('"', '""')
+                info_rows = conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+                if any(int(r[0]) == 0 and str(r[2]) == "sort_seq" for r in info_rows):
+                    has_leading_idx = True
+                    break
+            if has_leading_idx:
+                has_null = conn.execute(
+                    f"SELECT 1 FROM [{table}] WHERE sort_seq IS NULL LIMIT 1"
+                ).fetchone()
+                has_small = conn.execute(
+                    f"SELECT 1 FROM [{table}] WHERE sort_seq < ? LIMIT 1",
+                    (_MIN_EPOCH_MS_SORTSEQ,),
+                ).fetchone()
+                is_clean_ms = has_null is None and has_small is None
+        with self._lock:
+            self._cached_sortseq_ms[key] = is_clean_ms
+        return is_clean_ms
+
+    def chat_tail_signature(self, entry: ConversationEntry) -> str:
+        """Return an O(log N) digest of a conversation's tail rows across shards."""
+        digest = hashlib.sha256()
+        digest.update(f"ts:{entry.last_timestamp}\n".encode())
+        table = msg_table_name(entry.username)
+        for shard in sorted(entry.shards):
+            digest.update(f"s:{shard}\n".encode())
+            with self.open_shard(shard) as conn:
+                rows = conn.execute(
+                    f"SELECT rowid, COALESCE(sort_seq, 0), COALESCE(create_time, 0), "
+                    f"COALESCE(local_type, 0), COALESCE(status, 0) "
+                    f"FROM [{table}] ORDER BY rowid DESC LIMIT 5"
+                ).fetchall()
+            for row in rows:
+                digest.update(f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:{row[4]}\n".encode())
+        return f"v2tail:{digest.hexdigest()[:24]}"
+
     def catalog_entries(
         self, profile: CallerProfile
     ) -> tuple[list[ConversationEntry], list[dict[str, Any]]]:
@@ -1011,10 +1070,19 @@ class V2Engine:
         has_name2id = bool(id_to_name)
         clauses: list[str] = []
         params: list[Any] = []
+        # Never force ORDER BY sort_seq when extra_where is set so server_id/local_id/rowid
+        # point lookups keep using their dedicated indexes.
+        use_ms_sortseq = (extra_where is None) and self._table_has_ms_sortseq_index(shard, table)
         if after_ts is not None:
+            if use_ms_sortseq:
+                clauses.append(f"[{table}].sort_seq >= ?")
+                params.append(max(0, int(after_ts) * 1000 - _SORTSEQ_SLACK_MS))
             clauses.append("create_time >= ?")
             params.append(after_ts)
         if before_ts is not None:
+            if use_ms_sortseq:
+                clauses.append(f"[{table}].sort_seq <= ?")
+                params.append(int(before_ts) * 1000 + _SORTSEQ_SLACK_MS + 999)
             clauses.append("create_time <= ?")
             params.append(before_ts)
         if extra_where:
@@ -1022,18 +1090,29 @@ class V2Engine:
             params.extend(extra_params)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "DESC" if desc else "ASC"
-        limit_sql = "LIMIT ?" if limit is not None else ""
-        if limit is not None:
-            params.append(int(limit))
+        order_sql = (
+            f"ORDER BY [{table}].sort_seq {order}, [{table}].rowid {order}"
+            if use_ms_sortseq
+            else f"ORDER BY create_time {order}, COALESCE(sort_seq, 0) {order}, rowid {order}"
+        )
+        sql_limit = (
+            (int(limit) + _SORTSEQ_LIMIT_PAD if use_ms_sortseq else int(limit))
+            if limit is not None
+            else None
+        )
+        limit_sql = "LIMIT ?" if sql_limit is not None else ""
+        if sql_limit is not None:
+            params.append(sql_limit)
+        sort_seq_expr = (
+            f"[{table}].sort_seq" if use_ms_sortseq else "COALESCE(sort_seq, 0) AS sort_seq"
+        )
         packed_expr = "packed_info_data" if has_packed else "NULL AS packed_info_data"
         sender_expr = "real_sender_id" if has_sender_col else "NULL AS real_sender_id"
         sql = (
             f"SELECT rowid AS source_rowid, local_id, server_id, local_type, "
-            f"COALESCE(sort_seq, 0) AS sort_seq, create_time, status, "
+            f"{sort_seq_expr}, create_time, status, "
             f"message_content, WCDB_CT_message_content, {packed_expr}, {sender_expr} "
-            f"FROM [{table}] {where} "
-            f"ORDER BY create_time {order}, COALESCE(sort_seq, 0) {order}, rowid {order} "
-            f"{limit_sql}"
+            f"FROM [{table}] {where} {order_sql} {limit_sql}"
         )
         with self.open_shard(shard) as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -1091,6 +1170,10 @@ class V2Engine:
                     sender_name=sender_name,
                 )
             )
+        if use_ms_sortseq:
+            out.sort(key=self._sort_tuple, reverse=desc)
+            if limit is not None:
+                out = out[: int(limit)]
         return out
 
     def _merge_and_dedupe(self, records: list[RawMessageRecord]) -> list[RawMessageRecord]:

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -306,12 +307,14 @@ class SnapshotPublisher:
         *,
         wechat_plist: Path | None = None,
         before_swap_hook: Callable[[], None] | None = None,
+        swap_context: Callable[[], AbstractContextManager[None]] | None = None,
         verify_clone_id: bool | None = None,
     ) -> None:
         self.home = home
         self.source_root = source_root.resolve()
         self.wechat_plist = wechat_plist
         self.before_swap_hook = before_swap_hook
+        self.swap_context = swap_context
         self.verify_clone_id = (
             (sys.platform == "darwin") if verify_clone_id is None else verify_clone_id
         )
@@ -407,12 +410,15 @@ class SnapshotPublisher:
 
     def _swap_into_place(self, staging: Path) -> None:
         def _commit() -> None:
-            if self.before_swap_hook is not None:
-                self.before_swap_hook()
-            if not self.home.snapshot_dir.exists():
-                os.rename(staging, self.home.snapshot_dir)
-            else:
-                rename_swap_dirs(staging, self.home.snapshot_dir)
+            ctx = self.swap_context() if self.swap_context is not None else nullcontext()
+            with ctx:
+                if self.before_swap_hook is not None:
+                    self.before_swap_hook()
+                if not self.home.snapshot_dir.exists():
+                    os.rename(staging, self.home.snapshot_dir)
+                else:
+                    rename_swap_dirs(staging, self.home.snapshot_dir)
+            if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
 
         self._with_exclusive_lock(_commit)

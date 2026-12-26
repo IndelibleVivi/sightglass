@@ -14,7 +14,7 @@ Sightglass v2 is a local-first, read-only WeChat foundation for macOS: a residen
 
 | Mode | Path | Keys & DB access |
 | --- | --- | --- |
-| Mode A (default) | `sightglass` → `$SIGHTGLASS_HOME/query.sock` (`0600`, same UID) | Held exclusively inside Steward; caller stays keyless |
+| Mode A (default) | `sightglass` → `$SIGHTGLASS_HOME/query.sock` or `$SIGHTGLASS_SOCKET` (`0600`, same UID) | Held exclusively inside Steward; caller stays keyless |
 | Mode B (fallback) | Owner shell reads `db_snapshot/` under `flock(LOCK_SH)` | Ephemeral `0700` temp decrypt; lazily exports only needed shards and cleans up on exit/`SIGTERM`/`SIGHUP` |
 
 If `query.sock` is offline and the caller cannot read `keys.json` (for example, a sandboxed runner), `sightglass` exits `2` with `{"error":"steward_unavailable",...}` instead of guessing or returning empty results. On macOS, Mode B also includes a page-level HMAC-verified SQLCipher 4 raw decryption fallback when `sqlcipher_export` hits benign WCDB duplicate overflow references in unused tables.

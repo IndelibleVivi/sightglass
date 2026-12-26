@@ -182,6 +182,11 @@ def main() -> None:
                 svc.engine, "catalog_entries", return_value=([direct_entry, group_entry], [])
             ),
             mock.patch.object(svc.engine, "snapshot_generation_id", return_value="gen-synthetic"),
+            mock.patch.object(
+                svc.engine,
+                "chat_tail_signature",
+                side_effect=lambda e: f"v2tail:{e.username}",
+            ),
             mock.patch.object(svc.engine, "read_records_range", side_effect=fake_range),
             mock.patch.object(svc.engine, "sessions", return_value=fake_sessions),
             mock.patch.object(svc.engine, "read", side_effect=fake_read),

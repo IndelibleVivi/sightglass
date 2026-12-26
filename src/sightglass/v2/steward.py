@@ -313,7 +313,7 @@ class StewardService:
                 home,
                 self.source_root,
                 wechat_plist=wechat_plist,
-                before_swap_hook=self.engine.invalidate_cache,
+                swap_context=self.engine.swap_guard,
                 verify_clone_id=verify_clone_id,
             )
             if self.source_root is not None

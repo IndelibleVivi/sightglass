@@ -134,6 +134,9 @@ class V2Home:
 
     @property
     def socket_path(self) -> Path:
+        env_sock = os.environ.get("SIGHTGLASS_SOCKET")
+        if env_sock:
+            return Path(env_sock).expanduser()
         return self.root / "query.sock"
 
     @property

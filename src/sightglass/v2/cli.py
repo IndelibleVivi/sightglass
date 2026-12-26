@@ -30,11 +30,10 @@ def _try_broker(
 ) -> int | None:
     """Return exit code if Steward query.sock handled the call, or None if offline."""
     sock_path = home.socket_path
-    if not sock_path.exists():
-        return None
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        client.settimeout(60.0)
+        timeout = 300.0 if request.get("op") in {"index", "resource", "search"} else 60.0
+        client.settimeout(timeout)
         client.connect(str(sock_path))
     except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
         client.close()

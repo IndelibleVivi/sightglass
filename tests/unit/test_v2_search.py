@@ -19,6 +19,7 @@ from sightglass.v2.search import (
     pack_f16,
     slice_conversation_windows,
     tokenize_for_fts,
+    tokenize_query_for_fts,
     validate_endpoint_tier,
 )
 
@@ -61,11 +62,17 @@ class _FakeEngine:
         self, entries: list[ConversationEntry], records: dict[str, list[RawMessageRecord]]
     ) -> None:
         self.timezone = "Asia/Shanghai"
+        self.generation = "gen_synthetic_1"
         self._entries = entries
         self._records = records
 
     def snapshot_generation_id(self) -> str:
-        return "gen_synthetic_1"
+        return self.generation
+
+    def chat_tail_signature(self, entry: ConversationEntry) -> str:
+        items = self._records.get(entry.username, [])
+        tail = items[-1] if items else None
+        return f"v2tail:{tail.msg_id if tail else 'empty'}:{len(items)}"
 
     def catalog_entries(
         self, _profile: CallerProfile
@@ -155,6 +162,13 @@ class WindowSlicerAndVectorTests(unittest.TestCase):
         toks = set(tokenize_for_fts("快来看 SQLCipher-v4 协议"))
         for expected in ("c_快", "c_快来", "c_快来看", "w_sqlcipher-v4", "c_协", "c_协议"):
             self.assertIn(expected, toks)
+
+    def test_query_tokenizer_omits_1grams_for_multichar_cjk(self) -> None:
+        self.assertEqual(tokenize_query_for_fts("的"), ["c_的"])
+        phrase_toks = set(tokenize_query_for_fts("香港的申请"))
+        self.assertNotIn("c_的", phrase_toks)
+        for expected in ("c_香港", "c_港的", "c_的申", "c_申请", "c_香港的", "c_的申请"):
+            self.assertIn(expected, phrase_toks)
 
     def test_float16_cosine_scan_accuracy(self) -> None:
         v0 = [1.0, 0.0, 0.0, 0.0]
@@ -319,6 +333,50 @@ class HybridSearchBehaviorTests(unittest.TestCase):
         receipt = idx.sync_windows(self.engine, embed=True)  # type: ignore[arg-type]
         self.assertEqual(receipt["embedded_windows"], 1)
         self.assertTrue(all("破防" not in t and "拉面" not in t for t in seen_texts))
+
+    def test_incremental_sync_skips_unchanged_tail_and_replaces_superseded_window(self) -> None:
+        idx = V2SearchIndex(self.home, config={"timezone": "Asia/Shanghai"})
+        first = idx.sync_windows(self.engine)  # type: ignore[arg-type]
+        self.assertEqual(first["synced_chats"], 2)
+        self.assertEqual(first["total_windows"], 3)
+
+        # Changing snapshot generation with identical chat tails skips all chats.
+        self.engine.generation = "gen_synthetic_2"
+        second = idx.sync_windows(self.engine)  # type: ignore[arg-type]
+        self.assertEqual(second["synced_chats"], 0)
+        self.assertEqual(second["new_windows"], 0)
+        self.assertEqual(second["total_windows"], 3)
+
+        # Appending a follow-up message within 20 minutes replaces the partial tail window
+        # rather than keeping both [m3] and [m3, m4] in windows / windows_fts.
+        ts = 1_735_000_000
+        self.records[self.group.username].append(
+            _rec(self.group, 4, ts + 3060, "吃完拉面去喝杯咖啡")
+        )
+        self.engine.generation = "gen_synthetic_3"
+        third = idx.sync_windows(self.engine)  # type: ignore[arg-type]
+        self.assertEqual(third["synced_chats"], 1)
+        self.assertEqual(third["total_windows"], 3)
+
+        conn = idx._connect()
+        try:
+            old_hits = conn.execute(
+                "SELECT COUNT(*) FROM windows WHERE chat_id = ?", (self.group.chat_id,)
+            ).fetchone()[0]
+            self.assertEqual(old_hits, 2)
+            fts_count = conn.execute("SELECT COUNT(*) FROM windows_fts").fetchone()[0]
+            self.assertEqual(fts_count, 3)
+        finally:
+            conn.close()
+        rows, _ = idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "喝杯咖啡",
+            CallerProfile.owner_default(),
+            days=0,
+            auto_sync=False,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "group")
 
 
 if __name__ == "__main__":

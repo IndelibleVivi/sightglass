@@ -9,7 +9,7 @@ All private directories are `0700`; private files (`config.json`, `keys.json`, `
 - `db_snapshot/` — APFS CoW encrypted shards, `-wal` companions, and `.sightglass-snapshot.json`.
 - `cas/` — Content-addressed SHA-256 blobs, bindings, previews, and derived voice transcripts.
 - `index/` — Rebuildable `semantic.sqlite` (FTS5 1/2/3-gram + window metadata) and `vectors.f16`.
-- `query.sock` — Owner-only Unix socket served by Steward.
+- `query.sock` — Owner-only Unix socket served by Steward (`SIGHTGLASS_SOCKET` may point directly to it inside strict sandboxes that deny metadata/read access to `$SIGHTGLASS_HOME`).
 
 ## Isolated non-editable wheel install (internal APFS)
 

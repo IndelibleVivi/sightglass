@@ -364,6 +364,37 @@ class KeylessBrokerTests(unittest.TestCase):
                     release.set()
                     svc.stop()
 
+    def test_sightglass_socket_env_works_with_empty_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-envsock-") as tmp:
+            steward_home = V2Home(Path(tmp) / "st")
+            steward_home.ensure_private_dirs()
+            svc = StewardService(
+                steward_home,
+                keys_override=KeyStore(db_keys={}),
+                config_override={"timezone": "Asia/Shanghai"},
+            )
+            fake_rows = [{"chat_id": "sgchat_env", "name": "示例乙", "kind": "direct"}]
+            with mock.patch.object(svc.engine, "sessions", return_value=(fake_rows, [])):
+                svc.start()
+                try:
+                    empty_home = Path(tmp) / "empty-home"
+                    empty_home.mkdir(mode=0o700)
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with mock.patch.dict(
+                        os.environ,
+                        {"SIGHTGLASS_SOCKET": str(steward_home.socket_path)},
+                        clear=False,
+                    ):
+                        rc = run_cli(
+                            ["--home", str(empty_home), "sessions"],
+                            stdout=stdout,
+                            stderr=stderr,
+                        )
+                    self.assertEqual(rc, 0, stderr.getvalue())
+                    self.assertEqual(json.loads(stdout.getvalue().strip()), fake_rows[0])
+                finally:
+                    svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

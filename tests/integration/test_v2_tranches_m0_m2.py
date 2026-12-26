@@ -902,6 +902,87 @@ time.sleep(30)
         finally:
             eng_fb.close()
 
+    def test_ms_sortseq_index_path_and_create_time_inversion_ordering(self) -> None:
+        from sightglass.v2.config import CallerProfile, KeyStore
+        from sightglass.v2.engine import V2Engine
+
+        peer_ms = "wxid_peer_ms"
+        ms_base = 1_735_000_000
+        # Insert peer_ms into contact, session, and message_0 with indexed millisecond sort_seq
+        # including a 5-second inversion between sort_seq and create_time.
+        c = self._open_rw("contact/contact.db")
+        try:
+            c.execute("INSERT INTO contact VALUES (?, ?, ?)", (peer_ms, "毫秒索引友人", ""))
+            c.commit()
+        finally:
+            c.close()
+
+        s = self._open_rw("session/session.db")
+        try:
+            s.execute("INSERT INTO SessionTable VALUES (?, ?, ?)", (peer_ms, 0, ms_base + 20))
+            s.commit()
+        finally:
+            s.close()
+
+        m0 = self._open_rw("message/message_0.db")
+        try:
+            m0.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (3, ?)", (peer_ms,))
+            tbl_ms = _create_msg_table(m0, peer_ms)
+            m0.execute(f"CREATE INDEX [{tbl_ms}_SORTSEQ] ON [{tbl_ms}](sort_seq)")
+            m0.executemany(
+                f"INSERT INTO [{tbl_ms}] VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (1, 501, 1, (ms_base + 1) * 1000, 3, ms_base + 1, 0, "第一条", 0, None),
+                    # Higher sort_seq, earlier create_time (5s skew)
+                    (2, 502, 1, (ms_base + 15) * 1000, 3, ms_base + 10, 0, "时间较早", 0, None),
+                    # Lower sort_seq, later create_time (5s skew)
+                    (3, 503, 1, (ms_base + 10) * 1000, 3, ms_base + 15, 0, "时间较晚", 0, None),
+                    (4, 504, 1, (ms_base + 20) * 1000, 3, ms_base + 20, 0, "最新消息", 0, None),
+                ],
+            )
+            m0.commit()
+        finally:
+            m0.close()
+
+        pub = SnapshotPublisher(self.home, self.source_root, wechat_plist=self.plist_path)
+        pub.refresh()
+        keys = KeyStore.load(self.home.keys_path, home=self.home)
+        eng = V2Engine(self.home, keys, cache_connections=True)
+        try:
+            self.assertTrue(
+                eng._table_has_ms_sortseq_index("message/message_0.db", _table_for(peer_ms))
+            )
+            self.assertFalse(
+                eng._table_has_ms_sortseq_index("message/message_0.db", _table_for(self.peer_a))
+            )
+            tbl_ms = _table_for(peer_ms)
+            with eng.open_shard("message/message_0.db") as conn:
+                eqp_rows = conn.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid AS source_rowid, local_id, server_id, "
+                    f"local_type, [{tbl_ms}].sort_seq, create_time, status, message_content, "
+                    f"WCDB_CT_message_content, packed_info_data, real_sender_id FROM [{tbl_ms}] "
+                    f"ORDER BY [{tbl_ms}].sort_seq DESC, [{tbl_ms}].rowid DESC LIMIT 20"
+                ).fetchall()
+            plan_text = " ".join(str(r[3]) for r in eqp_rows)
+            self.assertIn("USING INDEX", plan_text)
+            self.assertNotIn("TEMP B-TREE", plan_text)
+            rows, _ = eng.read(chat_id_for(peer_ms), CallerProfile.owner_default(), limit=10)
+            self.assertEqual(
+                [r["text"] for r in rows], ["第一条", "时间较早", "时间较晚", "最新消息"]
+            )
+
+            anchor = rows[1]["msg_id"]
+            around_rows, _ = eng.read(
+                chat_id_for(peer_ms), CallerProfile.owner_default(), around=anchor, context=1
+            )
+            self.assertEqual([r["text"] for r in around_rows], ["第一条", "时间较早", "时间较晚"])
+
+            sess_rows, _ = eng.sessions(CallerProfile.owner_default(), limit=5)
+            ms_sess = next(r for r in sess_rows if r["raw_id"] == peer_ms)
+            self.assertEqual(ms_sess["summary"], "最新消息")
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()
