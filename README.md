@@ -32,7 +32,7 @@ Stdout emits strict UTF-8 JSONL (zero rows and exit `0` when nothing matches). E
 | `sightglass read <chat>` | Chronological messages with `v6.r2` `Name2Id` attribution, replies, bounded forwarded `<recordinfo>`, and attachments (`--limit`, `--hours`, `--around`, `--after`, `--before`, `--context 20`, `--speaker`, `--raw-urls`, `--refresh`) |
 | `sightglass search <query...>` | Dialogue-window search, defaulting to `--scope all` so direct chats are never dropped (`--chats`, `--days 30`, `--after`, `--before`, `--mode auto\|lexical\|hybrid\|semantic`, `--rerank`, `--window 3`, `--limit 30`, `--raw-urls`) |
 | `sightglass resource <msg_id>` | Private SHA-256 CAS lookup, V2 `.dat` image decode, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcription, and read-only `--stage-dir DIR` (`0400`) delivery (`--index 0`, `--view meta\|path\|text\|preview`) |
-| `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90`, `--after`, `--chats`, `--embed`, `--rebuild`) |
+| `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90`, `--after`, `--chats`, `--embed`, `--embed-limit N`, `--rebuild`) |
 | `sightglass steward` | Run the resident APFS snapshot publisher and `query.sock` broker (`--source-root`, `--keys-file`, `--interval 300`, `--once`) |
 
 ## Dialogue-window hybrid search & privacy

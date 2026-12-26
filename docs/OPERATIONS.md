@@ -42,10 +42,10 @@ Define the `peer` profile under `config.json` `profiles` (non-owner profiles def
 
 ## Optional semantic endpoints
 
-Configure `semantic.embed` (`tier`: `tier1` loopback default, `tier2` LAN/tailnet, or `tier3` with explicit `semantic.egress_allowlist`) and optional `semantic.rerank`, then run:
+Configure `semantic.embed` (`tier`: `tier1` loopback default, `tier2` LAN/tailnet, or `tier3` with explicit `semantic.egress_allowlist`; supports `query_timeout_seconds`, `max_text_chars`, `background_batch`, and `background_days`) and optional `semantic.rerank` (`top_n`, `batch_size`, `max_text_chars`). Steward hot-reloads `config.json` on `mtime` change without requiring a restart, and embeddings checkpoint newest-first per batch:
 
 ```bash
-sightglass index --days 90 --embed
+sightglass index --days 90 --embed --embed-limit 10
 ```
 
 ## Verification & troubleshooting

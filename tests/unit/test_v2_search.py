@@ -8,6 +8,9 @@ import unittest
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from unittest import mock
+
+import httpx
 
 from sightglass.v2.config import CallerProfile, V2Home
 from sightglass.v2.engine import ConversationEntry, RawMessageRecord
@@ -15,6 +18,7 @@ from sightglass.v2.errors import V2Error
 from sightglass.v2.ids import chat_id_for, encode_msg_id
 from sightglass.v2.search import (
     V2SearchIndex,
+    _http_rerank,
     cosine_scores_f16,
     pack_f16,
     slice_conversation_windows,
@@ -377,6 +381,129 @@ class HybridSearchBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["kind"], "group")
+
+    def test_embed_limit_checkpoints_newest_first_and_resumes(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_embed(texts: Sequence[str]) -> list[list[float]]:
+            calls.append(list(texts))
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        idx = V2SearchIndex(
+            self.home,
+            config={"semantic": {"embed": {"tier": "tier1", "model": "fake", "batch_size": 1}}},
+            embed_fn=fake_embed,
+        )
+        first = idx.sync_windows(self.engine, embed=True, embed_limit=2)  # type: ignore[arg-type]
+        self.assertEqual(first["embedded_windows"], 2)
+        self.assertEqual(first["dense_windows"], 2)
+        self.assertEqual(len(calls), 2)
+        # Newest windows first: ramen (ts+3000) and breakdown (ts+20) before direct (ts+10).
+        self.assertIn("拉面", calls[0][0])
+        self.assertIn("破防", calls[1][0])
+        self.assertEqual(idx.vec_path.stat().st_size, 2 * 4 * 2)
+
+        # Resume embeds only the remaining oldest window without re-embedding prior two.
+        second = idx.sync_windows(self.engine, embed=True, embed_limit=2)  # type: ignore[arg-type]
+        self.assertEqual(second["embedded_windows"], 1)
+        self.assertEqual(second["dense_windows"], 3)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("架构迁移", calls[2][0])
+        self.assertEqual(idx.vec_path.stat().st_size, 3 * 4 * 2)
+
+    def test_http_embed_failure_degrades_gracefully_to_lexical_only(self) -> None:
+        idx = V2SearchIndex(
+            self.home,
+            config={
+                "semantic": {
+                    "embed": {
+                        "tier": "tier1",
+                        "endpoint": "http://127.0.0.1:9/v1/embeddings",
+                        "model": "offline",
+                        "query_timeout_seconds": 1.0,
+                    }
+                }
+            },
+        )
+        # Populate one dense slot via an injected encoder so search attempts the HTTP query call.
+        seed_idx = V2SearchIndex(
+            self.home,
+            config=idx.config,
+            embed_fn=lambda texts: [[1.0, 0.0, 0.0, 0.0] for _ in texts],
+        )
+        seed_idx.sync_windows(self.engine, embed=True, embed_limit=1)  # type: ignore[arg-type]
+
+        with mock.patch(
+            "sightglass.v2.search.httpx.Client.post",
+            side_effect=httpx.ConnectError("connection refused"),
+        ):
+            rows, warns = idx.search(
+                self.engine,  # type: ignore[arg-type]
+                "拉面",
+                CallerProfile.owner_default(),
+                days=0,
+                mode="auto",
+                auto_sync=False,
+            )
+        self.assertGreaterEqual(len(rows), 1)
+        self.assertEqual(rows[0]["retrieval_mode"], "lexical_only")
+        self.assertTrue(any(w["warning"] == "semantic_degraded" for w in warns))
+
+    def test_http_rerank_chunks_batches_and_respects_top_n(self) -> None:
+        seen_batches: list[list[str]] = []
+
+        class _Resp:
+            def __init__(self, n: int) -> None:
+                self._n = n
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "results": [{"index": i, "relevance_score": float(i)} for i in range(self._n)]
+                }
+
+        def fake_post(_self: Any, _url: str, *, json: dict[str, Any], headers: Any) -> _Resp:
+            del headers
+            docs = list(json["documents"])
+            seen_batches.append(docs)
+            return _Resp(len(docs))
+
+        cfg = {
+            "tier": "tier2",
+            "endpoint": "http://127.0.0.1:18137/v1/rerank",
+            "model": "fake-rr",
+            "batch_size": 2,
+            "max_text_chars": 5,
+        }
+        with mock.patch("sightglass.v2.search.httpx.Client.post", new=fake_post):
+            scores = _http_rerank(cfg, "q", ["abcdef", "ghijkl", "mnopqr"])
+        self.assertEqual(seen_batches, [["abcde", "ghijk"], ["mnopq"]])
+        self.assertEqual(scores, [0.0, 1.0, 0.0])
+
+        rerank_calls: list[int] = []
+
+        def fake_rerank(_q: str, docs: Sequence[str]) -> list[float]:
+            rerank_calls.append(len(docs))
+            return [0.9 if "架构" in d else 0.1 for d in docs]
+
+        idx = V2SearchIndex(
+            self.home,
+            config={"semantic": {"rerank": {"top_n": 2}}},
+            rerank_fn=fake_rerank,
+        )
+        rows, _ = idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "拉面 架构 破防",
+            CallerProfile.owner_default(),
+            days=0,
+            mode="auto",
+            rerank=True,
+        )
+        self.assertEqual(rerank_calls, [2])
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows[0]["retrieval_mode"], "lexical_reranked")
 
 
 if __name__ == "__main__":

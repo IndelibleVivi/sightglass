@@ -346,7 +346,9 @@ def slice_conversation_windows(
     return windows
 
 
-def _http_embed(cfg: dict[str, Any], texts: Sequence[str]) -> list[list[float]]:
+def _http_embed(
+    cfg: dict[str, Any], texts: Sequence[str], *, is_query: bool = False
+) -> list[list[float]]:
     url = str(cfg.get("endpoint") or "").strip()
     tier = str(cfg.get("tier") or "tier1")
     validate_endpoint_tier(url, tier)
@@ -356,29 +358,37 @@ def _http_embed(cfg: dict[str, Any], texts: Sequence[str]) -> list[list[float]]:
     if isinstance(api_key_env, str) and api_key_env and os.environ.get(api_key_env):
         headers["Authorization"] = f"Bearer {os.environ[api_key_env]}"
     batch_size = max(1, int(cfg.get("batch_size", 16)))
-    timeout = float(cfg.get("timeout_seconds", 30.0))
+    max_chars = int(cfg.get("max_text_chars", 2400))
+    timeout = float(
+        cfg.get("query_timeout_seconds", 8.0) if is_query else cfg.get("timeout_seconds", 60.0)
+    )
     vectors: list[list[float]] = []
-    with httpx.Client(timeout=timeout) as client:
-        for i in range(0, len(texts), batch_size):
-            batch = list(texts[i : i + batch_size])
-            payload: dict[str, Any] = {"input": batch}
-            if model:
-                payload["model"] = model
-            resp = client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-            items = sorted(data.get("data", []), key=lambda item: int(item.get("index", 0)))
-            if len(items) != len(batch):
-                raise V2Error("semantic_unavailable", "embedding response count mismatch")
-            for item in items:
-                vec = item.get("embedding")
-                if not isinstance(vec, list) or not vec:
-                    raise V2Error("semantic_unavailable", "embedding response missing vector")
-                vectors.append([float(x) for x in vec])
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            for i in range(0, len(texts), batch_size):
+                batch = [t[:max_chars] if max_chars > 0 else t for t in texts[i : i + batch_size]]
+                payload: dict[str, Any] = {"input": batch}
+                if model:
+                    payload["model"] = model
+                resp = client.post(url, json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                items = sorted(data.get("data", []), key=lambda item: int(item.get("index", 0)))
+                if len(items) != len(batch):
+                    raise V2Error("semantic_unavailable", "embedding response count mismatch")
+                for item in items:
+                    vec = item.get("embedding")
+                    if not isinstance(vec, list) or not vec:
+                        raise V2Error("semantic_unavailable", "embedding response missing vector")
+                    vectors.append([float(x) for x in vec])
+    except (httpx.HTTPError, ValueError) as exc:
+        raise V2Error("semantic_unavailable", f"embedding request failed: {exc}") from exc
     return vectors
 
 
 def _http_rerank(cfg: dict[str, Any], query: str, documents: Sequence[str]) -> list[float]:
+    if not documents:
+        return []
     url = str(cfg.get("endpoint") or "").strip()
     tier = str(cfg.get("tier") or "tier1")
     validate_endpoint_tier(url, tier)
@@ -387,22 +397,35 @@ def _http_rerank(cfg: dict[str, Any], query: str, documents: Sequence[str]) -> l
     api_key_env = cfg.get("api_key_env")
     if isinstance(api_key_env, str) and api_key_env and os.environ.get(api_key_env):
         headers["Authorization"] = f"Bearer {os.environ[api_key_env]}"
+    batch_size = max(1, int(cfg.get("batch_size", 8)))
+    max_chars = int(cfg.get("max_text_chars", 1600))
     timeout = float(cfg.get("timeout_seconds", 30.0))
-    payload: dict[str, Any] = {"query": query, "documents": list(documents)}
-    if model:
-        payload["model"] = model
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-    results = data.get("results")
-    if not isinstance(results, list):
-        raise V2Error("reranker_unavailable", "rerank response missing results")
-    scores = [0.0] * len(documents)
-    for item in results:
-        idx = int(item.get("index", -1))
-        if 0 <= idx < len(scores):
-            scores[idx] = float(item.get("relevance_score", item.get("score", 0.0)))
+    scores = [float("-inf")] * len(documents)
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            for i in range(0, len(documents), batch_size):
+                chunk = [
+                    d[:max_chars] if max_chars > 0 else d for d in documents[i : i + batch_size]
+                ]
+                payload: dict[str, Any] = {"query": query, "documents": chunk}
+                if model:
+                    payload["model"] = model
+                resp = client.post(url, json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                results = data.get("results")
+                if not isinstance(results, list):
+                    raise V2Error("reranker_unavailable", "rerank response missing results")
+                seen: set[int] = set()
+                for item in results:
+                    idx = int(item.get("index", -1))
+                    if 0 <= idx < len(chunk):
+                        scores[i + idx] = float(item.get("relevance_score", item.get("score", 0.0)))
+                        seen.add(idx)
+                if len(seen) != len(chunk):
+                    raise V2Error("reranker_unavailable", "rerank response count mismatch")
+    except (httpx.HTTPError, ValueError) as exc:
+        raise V2Error("reranker_unavailable", f"rerank request failed: {exc}") from exc
     return scores
 
 
@@ -426,6 +449,7 @@ class V2SearchIndex:
         self.embed_fn = embed_fn
         self.rerank_fn = rerank_fn
         self._sync_lock = threading.Lock()
+        self._embed_lock = threading.Lock()
         self._ephemeral_dir: tempfile.TemporaryDirectory[str] | None = None
         if ephemeral:
             self._ephemeral_dir = tempfile.TemporaryDirectory(prefix="sg-idx-")
@@ -435,6 +459,12 @@ class V2SearchIndex:
             self.index_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.index_dir / "semantic.sqlite"
         self.vec_path = self.index_dir / "vectors.f16"
+
+    def update_config(self, config: dict[str, Any]) -> None:
+        self.config = dict(config)
+        self.semantic_cfg = (
+            dict(self.config["semantic"]) if isinstance(self.config.get("semantic"), dict) else {}
+        )
 
     def close(self) -> None:
         if self._ephemeral_dir is not None:
@@ -530,7 +560,7 @@ class V2SearchIndex:
             return self.embed_fn(inputs)
         if not isinstance(embed_cfg, dict) or not embed_cfg.get("endpoint"):
             raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
-        return _http_embed(embed_cfg, inputs)
+        return _http_embed(embed_cfg, inputs, is_query=is_query)
 
     def _rerank_texts(self, query: str, docs: Sequence[str]) -> list[float]:
         if self.rerank_fn is not None:
@@ -561,13 +591,18 @@ class V2SearchIndex:
         after_ts: int | None = None,
         chats: set[str] | None = None,
         embed: bool = False,
+        embed_limit: int | None = None,
         rebuild: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        if embed and not self._has_encoder():
+            raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
         entries, warnings = engine.catalog_entries(CallerProfile.owner_default())
         gen = engine.snapshot_generation_id()
         now_iso = datetime.now(UTC).isoformat(timespec="seconds")
         target_after = 0 if after_ts is None else max(0, int(after_ts))
+        synced_chats = 0
+        new_windows = 0
 
         with self._sync_lock:
             conn = self._connect()
@@ -584,291 +619,334 @@ class V2SearchIndex:
                 else:
                     meta = self._index_meta(conn)
 
-                if (
+                skip_scan = (
                     not rebuild
                     and chats is None
                     and meta.get("last_sync_gen") == gen
                     and "last_sync_after_ts" in meta
                     and int(meta["last_sync_after_ts"]) <= target_after
-                ):
-                    embedded_now = 0
-                    if embed and self._has_encoder():
-                        embedded_now = self._embed_missing_locked(conn)
-                    elif embed and not self._has_encoder():
-                        raise V2Error(
-                            "semantic_unavailable", "no semantic embedding endpoint configured"
+                )
+                if not skip_scan:
+                    for entry in entries:
+                        if chats and entry.username not in chats and entry.chat_id not in chats:
+                            continue
+                        if (
+                            entry.last_timestamp > 0
+                            and target_after > 0
+                            and entry.last_timestamp < target_after
+                        ):
+                            continue
+                        shard_sig = (
+                            engine.chat_tail_signature(entry)
+                            if hasattr(engine, "chat_tail_signature")
+                            else f"{gen}:{entry.last_timestamp}"
                         )
-                    conn.commit()
-                    total_windows = int(conn.execute("SELECT COUNT(*) FROM windows").fetchone()[0])
-                    dense_windows = int(
-                        conn.execute("SELECT COUNT(*) FROM windows WHERE vec_slot >= 0").fetchone()[
-                            0
-                        ]
-                    )
-                    return {
-                        "synced_chats": 0,
-                        "new_windows": 0,
-                        "embedded_windows": embedded_now,
-                        "total_windows": total_windows,
-                        "dense_windows": dense_windows,
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-                        "warnings": warnings,
-                    }
-
-                synced_chats = 0
-                new_windows = 0
-                for entry in entries:
-                    if chats and entry.username not in chats and entry.chat_id not in chats:
-                        continue
-                    if (
-                        entry.last_timestamp > 0
-                        and target_after > 0
-                        and entry.last_timestamp < target_after
-                    ):
-                        continue
-                    shard_sig = (
-                        engine.chat_tail_signature(entry)
-                        if hasattr(engine, "chat_tail_signature")
-                        else f"{gen}:{entry.last_timestamp}"
-                    )
-                    prev = conn.execute(
-                        "SELECT shard_sig, indexed_after_ts FROM chat_state WHERE chat_id = ?",
-                        (entry.chat_id,),
-                    ).fetchone()
-                    if (
-                        prev is not None
-                        and prev["shard_sig"] == shard_sig
-                        and int(prev["indexed_after_ts"]) <= target_after
-                    ):
-                        continue
-                    replace_from_ts = target_after
-                    anchor_start_msg_id: str | None = None
-                    if prev is not None and int(prev["indexed_after_ts"]) <= target_after:
-                        last_win = conn.execute(
-                            "SELECT start_ts, start_msg_id FROM windows "
-                            "WHERE chat_id = ? ORDER BY end_ts DESC, window_row DESC LIMIT 1",
+                        prev = conn.execute(
+                            "SELECT shard_sig, indexed_after_ts FROM chat_state WHERE chat_id = ?",
                             (entry.chat_id,),
                         ).fetchone()
-                        if last_win is not None:
-                            replace_from_ts = max(target_after, int(last_win["start_ts"]))
-                            anchor_start_msg_id = str(last_win["start_msg_id"])
-                    recs = engine.read_records_range(
-                        entry,
-                        after_ts=replace_from_ts if replace_from_ts > 0 else None,
-                        limit=MAX_MESSAGES_PER_CHAT_SYNC,
-                        desc=True,
-                    )
-                    recs.sort(key=engine._sort_tuple)
-                    if anchor_start_msg_id is not None:
-                        anchor_idx = next(
-                            (i for i, r in enumerate(recs) if r.msg_id == anchor_start_msg_id),
-                            None,
-                        )
-                        if anchor_idx is not None:
-                            recs = recs[anchor_idx:]
-                        else:
-                            anchor_start_msg_id = None
-                            replace_from_ts = target_after
-                            recs = engine.read_records_range(
-                                entry,
-                                after_ts=target_after if target_after > 0 else None,
-                                limit=MAX_MESSAGES_PER_CHAT_SYNC,
-                                desc=True,
-                            )
-                            recs.sort(key=engine._sort_tuple)
-                    windows = slice_conversation_windows(
-                        entry,
-                        recs,
-                        tz_name=engine.timezone,
-                        shard_generation=gen,
-                    )
-                    new_ids = {w.window_id for w in windows}
-                    cleanup_from_ts = (
-                        recs[0].create_time
                         if (
-                            anchor_start_msg_id is None
-                            and len(recs) >= MAX_MESSAGES_PER_CHAT_SYNC
-                            and recs
-                        )
-                        else replace_from_ts
-                    )
-                    stale_rows = conn.execute(
-                        "SELECT window_row, window_id FROM windows "
-                        "WHERE chat_id = ? AND start_ts >= ?",
-                        (entry.chat_id, cleanup_from_ts),
-                    ).fetchall()
-                    for sr in stale_rows:
-                        if str(sr["window_id"]) not in new_ids:
-                            wrow = int(sr["window_row"])
-                            conn.execute("DELETE FROM windows_fts WHERE rowid = ?", (wrow,))
-                            conn.execute("DELETE FROM windows WHERE window_row = ?", (wrow,))
-                    for win in windows:
-                        existing = conn.execute(
-                            "SELECT window_row FROM windows WHERE window_id = ?",
-                            (win.window_id,),
-                        ).fetchone()
-                        if existing is not None:
+                            prev is not None
+                            and prev["shard_sig"] == shard_sig
+                            and int(prev["indexed_after_ts"]) <= target_after
+                        ):
                             continue
-                        msg_meta = json.dumps(
-                            {"ids": list(win.msg_ids), "lines": list(win.msg_texts)},
-                            ensure_ascii=False,
-                            separators=(",", ":"),
+                        replace_from_ts = target_after
+                        anchor_start_msg_id: str | None = None
+                        if prev is not None and int(prev["indexed_after_ts"]) <= target_after:
+                            last_win = conn.execute(
+                                "SELECT start_ts, start_msg_id FROM windows "
+                                "WHERE chat_id = ? ORDER BY end_ts DESC, window_row DESC LIMIT 1",
+                                (entry.chat_id,),
+                            ).fetchone()
+                            if last_win is not None:
+                                replace_from_ts = max(target_after, int(last_win["start_ts"]))
+                                anchor_start_msg_id = str(last_win["start_msg_id"])
+                        recs = engine.read_records_range(
+                            entry,
+                            after_ts=replace_from_ts if replace_from_ts > 0 else None,
+                            limit=MAX_MESSAGES_PER_CHAT_SYNC,
+                            desc=True,
                         )
-                        cur = conn.execute(
+                        recs.sort(key=engine._sort_tuple)
+                        if anchor_start_msg_id is not None:
+                            anchor_idx = next(
+                                (i for i, r in enumerate(recs) if r.msg_id == anchor_start_msg_id),
+                                None,
+                            )
+                            if anchor_idx is not None:
+                                recs = recs[anchor_idx:]
+                            else:
+                                anchor_start_msg_id = None
+                                replace_from_ts = target_after
+                                recs = engine.read_records_range(
+                                    entry,
+                                    after_ts=target_after if target_after > 0 else None,
+                                    limit=MAX_MESSAGES_PER_CHAT_SYNC,
+                                    desc=True,
+                                )
+                                recs.sort(key=engine._sort_tuple)
+                        windows = slice_conversation_windows(
+                            entry,
+                            recs,
+                            tz_name=engine.timezone,
+                            shard_generation=gen,
+                        )
+                        new_ids = {w.window_id for w in windows}
+                        cleanup_from_ts = (
+                            recs[0].create_time
+                            if (
+                                anchor_start_msg_id is None
+                                and len(recs) >= MAX_MESSAGES_PER_CHAT_SYNC
+                                and recs
+                            )
+                            else replace_from_ts
+                        )
+                        stale_rows = conn.execute(
+                            "SELECT window_row, window_id FROM windows "
+                            "WHERE chat_id = ? AND start_ts >= ?",
+                            (entry.chat_id, cleanup_from_ts),
+                        ).fetchall()
+                        for sr in stale_rows:
+                            if str(sr["window_id"]) not in new_ids:
+                                wrow = int(sr["window_row"])
+                                conn.execute("DELETE FROM windows_fts WHERE rowid = ?", (wrow,))
+                                conn.execute("DELETE FROM windows WHERE window_row = ?", (wrow,))
+                        for win in windows:
+                            existing = conn.execute(
+                                "SELECT window_row FROM windows WHERE window_id = ?",
+                                (win.window_id,),
+                            ).fetchone()
+                            if existing is not None:
+                                continue
+                            msg_meta = json.dumps(
+                                {"ids": list(win.msg_ids), "lines": list(win.msg_texts)},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            cur = conn.execute(
+                                """
+                                INSERT INTO windows(
+                                    window_id, chat_id, chat_username, chat_name, chat_kind,
+                                    shard_generation, start_msg_id, end_msg_id, start_ts, end_ts,
+                                    rendered_text, messages_json, vec_slot
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, -1)
+                                """,
+                                (
+                                    win.window_id,
+                                    win.chat_id,
+                                    win.chat_username,
+                                    win.chat_name,
+                                    win.chat_kind,
+                                    win.shard_generation,
+                                    win.start_msg_id,
+                                    win.end_msg_id,
+                                    win.start_ts,
+                                    win.end_ts,
+                                    win.rendered_text,
+                                    msg_meta,
+                                ),
+                            )
+                            win_row = int(cur.lastrowid or 0)
+                            fts_text = " ".join(
+                                tokenize_for_fts(f"{win.chat_name} {win.rendered_text}")
+                            )
+                            conn.execute(
+                                "INSERT INTO windows_fts(rowid, tokens) VALUES (?, ?)",
+                                (win_row, fts_text),
+                            )
+                            new_windows += 1
+                        conn.execute(
                             """
-                            INSERT INTO windows(
-                                window_id, chat_id, chat_username, chat_name, chat_kind,
-                                shard_generation, start_msg_id, end_msg_id, start_ts, end_ts,
-                                rendered_text, messages_json, vec_slot
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, -1)
+                            INSERT INTO chat_state(chat_id, shard_sig, indexed_after_ts, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(chat_id) DO UPDATE SET
+                                shard_sig = excluded.shard_sig,
+                                indexed_after_ts = MIN(
+                                    chat_state.indexed_after_ts, excluded.indexed_after_ts
+                                ),
+                                updated_at = excluded.updated_at
                             """,
-                            (
-                                win.window_id,
-                                win.chat_id,
-                                win.chat_username,
-                                win.chat_name,
-                                win.chat_kind,
-                                win.shard_generation,
-                                win.start_msg_id,
-                                win.end_msg_id,
-                                win.start_ts,
-                                win.end_ts,
-                                win.rendered_text,
-                                msg_meta,
-                            ),
+                            (entry.chat_id, shard_sig, target_after, now_iso),
                         )
-                        win_row = int(cur.lastrowid or 0)
-                        fts_text = " ".join(
-                            tokenize_for_fts(f"{win.chat_name} {win.rendered_text}")
+                        synced_chats += 1
+
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('indexed_at', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (now_iso,),
+                    )
+                    if chats is None:
+                        new_after = (
+                            target_after
+                            if (rebuild or "last_sync_after_ts" not in meta)
+                            else min(int(meta["last_sync_after_ts"]), target_after)
                         )
                         conn.execute(
-                            "INSERT INTO windows_fts(rowid, tokens) VALUES (?, ?)",
-                            (win_row, fts_text),
+                            "INSERT INTO meta(key, value) VALUES ('last_sync_gen', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (gen,),
                         )
-                        new_windows += 1
-                    conn.execute(
-                        """
-                        INSERT INTO chat_state(chat_id, shard_sig, indexed_after_ts, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(chat_id) DO UPDATE SET
-                            shard_sig = excluded.shard_sig,
-                            indexed_after_ts = MIN(
-                                chat_state.indexed_after_ts, excluded.indexed_after_ts
-                            ),
-                            updated_at = excluded.updated_at
-                        """,
-                        (entry.chat_id, shard_sig, target_after, now_iso),
-                    )
-                    synced_chats += 1
+                        conn.execute(
+                            "INSERT INTO meta(key, value) VALUES ('last_sync_after_ts', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (str(new_after),),
+                        )
+                    conn.commit()
+            finally:
+                conn.close()
 
-                embedded_now = 0
-                if embed and self._has_encoder():
-                    embedded_now = self._embed_missing_locked(conn)
-                elif embed and not self._has_encoder():
-                    raise V2Error(
-                        "semantic_unavailable", "no semantic embedding endpoint configured"
-                    )
+        embedded_now = 0
+        if embed:
+            embedded_now = self.embed_missing(
+                after_ts=target_after if target_after > 0 else None,
+                chats=chats,
+                max_windows=embed_limit,
+            )
 
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('indexed_at', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (now_iso,),
-                )
-                if chats is None:
-                    new_after = (
-                        target_after
-                        if (rebuild or "last_sync_after_ts" not in meta)
-                        else min(int(meta["last_sync_after_ts"]), target_after)
-                    )
-                    conn.execute(
-                        "INSERT INTO meta(key, value) VALUES ('last_sync_gen', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (gen,),
-                    )
-                    conn.execute(
-                        "INSERT INTO meta(key, value) VALUES ('last_sync_after_ts', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (str(new_after),),
-                    )
-                conn.commit()
+        with self._sync_lock:
+            conn = self._connect()
+            try:
                 total_windows = int(conn.execute("SELECT COUNT(*) FROM windows").fetchone()[0])
                 dense_windows = int(
                     conn.execute("SELECT COUNT(*) FROM windows WHERE vec_slot >= 0").fetchone()[0]
                 )
-                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-                return {
-                    "synced_chats": synced_chats,
-                    "new_windows": new_windows,
-                    "embedded_windows": embedded_now,
-                    "total_windows": total_windows,
-                    "dense_windows": dense_windows,
-                    "elapsed_ms": elapsed_ms,
-                    "warnings": warnings,
-                }
             finally:
                 conn.close()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return {
+            "synced_chats": synced_chats,
+            "new_windows": new_windows,
+            "embedded_windows": embedded_now,
+            "total_windows": total_windows,
+            "dense_windows": dense_windows,
+            "elapsed_ms": elapsed_ms,
+            "warnings": warnings,
+        }
 
-    def _embed_missing_locked(self, conn: sqlite3.Connection) -> int:
-        recipe = self._recipe_id()
-        meta = self._index_meta(conn)
-        prev_recipe = meta.get("embed_recipe")
-        dim = int(meta["embed_dim"]) if meta.get("embed_dim") else 0
-        if prev_recipe and prev_recipe != recipe:
-            conn.execute("UPDATE windows SET vec_slot = -1")
-            if self.vec_path.exists():
-                self.vec_path.unlink()
-            dim = 0
-        pending = conn.execute(
-            "SELECT window_row, chat_username, chat_id, rendered_text FROM windows "
-            "WHERE vec_slot < 0 ORDER BY window_row ASC"
-        ).fetchall()
-        eligible = [
-            row
-            for row in pending
-            if self._chat_embed_allowed(str(row["chat_username"]), str(row["chat_id"]))
-        ]
-        if not eligible:
-            return 0
-        texts = [str(row["rendered_text"]) for row in eligible]
-        vectors = self._encode_texts(texts, is_query=False)
-        if len(vectors) != len(eligible):
-            raise V2Error("semantic_unavailable", "embedding count mismatch")
-        vec_dim = len(vectors[0])
-        if dim == 0:
-            dim = vec_dim
-        elif vec_dim != dim:
-            raise V2Error(
-                "semantic_dim_mismatch",
-                f"embedding dimension {vec_dim} does not match existing index {dim}",
+    def embed_missing(
+        self,
+        *,
+        after_ts: int | None = None,
+        chats: set[str] | None = None,
+        max_windows: int | None = None,
+    ) -> int:
+        """Embed pending windows newest-first in checkpointed batches.
+
+        Avoids holding SQLite locks during HTTP encoding calls.
+        """
+        if not self._has_encoder():
+            raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
+        with self._embed_lock:
+            recipe = self._recipe_id()
+            with self._sync_lock:
+                conn = self._connect()
+                try:
+                    meta = self._index_meta(conn)
+                    prev_recipe = meta.get("embed_recipe")
+                    dim = int(meta["embed_dim"]) if meta.get("embed_dim") else 0
+                    if prev_recipe and prev_recipe != recipe:
+                        conn.execute("UPDATE windows SET vec_slot = -1")
+                        if self.vec_path.exists():
+                            self.vec_path.unlink()
+                        conn.execute("DELETE FROM meta WHERE key IN ('embed_dim', 'embed_recipe')")
+                        conn.commit()
+                        dim = 0
+                    if after_ts is not None and after_ts > 0:
+                        pending = conn.execute(
+                            "SELECT window_row, chat_username, chat_id, rendered_text FROM windows "
+                            "WHERE vec_slot < 0 AND end_ts >= ? "
+                            "ORDER BY end_ts DESC, window_row DESC",
+                            (int(after_ts),),
+                        ).fetchall()
+                    else:
+                        pending = conn.execute(
+                            "SELECT window_row, chat_username, chat_id, rendered_text FROM windows "
+                            "WHERE vec_slot < 0 ORDER BY end_ts DESC, window_row DESC"
+                        ).fetchall()
+                finally:
+                    conn.close()
+
+            eligible = [
+                (int(row["window_row"]), str(row["rendered_text"]))
+                for row in pending
+                if (not chats or str(row["chat_username"]) in chats or str(row["chat_id"]) in chats)
+                and self._chat_embed_allowed(str(row["chat_username"]), str(row["chat_id"]))
+            ]
+            if max_windows is not None and max_windows > 0:
+                eligible = eligible[: int(max_windows)]
+            if not eligible:
+                return 0
+
+            embed_cfg = self.semantic_cfg.get("embed")
+            step = (
+                max(1, int(embed_cfg.get("batch_size", 16))) if isinstance(embed_cfg, dict) else 16
             )
-        next_slot = (self.vec_path.stat().st_size // (dim * 2)) if self.vec_path.exists() else 0
-        blob = bytearray()
-        updates: list[tuple[int, int]] = []
-        for offset, (row, vec) in enumerate(zip(eligible, vectors, strict=True)):
-            if len(vec) != dim:
-                raise V2Error("semantic_dim_mismatch", "inconsistent vector dimension in batch")
-            blob.extend(pack_f16(vec))
-            updates.append((next_slot + offset, int(row["window_row"])))
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        fd = os.open(self.vec_path, flags, 0o600)
-        try:
-            os.write(fd, blob)
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        conn.executemany("UPDATE windows SET vec_slot = ? WHERE window_row = ?", updates)
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES ('embed_dim', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(dim),),
-        )
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES ('embed_recipe', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (recipe,),
-        )
-        return len(updates)
+            total_embedded = 0
+            for offset in range(0, len(eligible), step):
+                chunk = eligible[offset : offset + step]
+                vectors = self._encode_texts([text for _, text in chunk], is_query=False)
+                if len(vectors) != len(chunk):
+                    raise V2Error("semantic_unavailable", "embedding count mismatch")
+                vec_dim = len(vectors[0])
+                if dim == 0:
+                    dim = vec_dim
+                elif vec_dim != dim:
+                    raise V2Error(
+                        "semantic_dim_mismatch",
+                        f"embedding dimension {vec_dim} does not match existing index {dim}",
+                    )
+                blob = bytearray()
+                for vec in vectors:
+                    if len(vec) != dim:
+                        raise V2Error(
+                            "semantic_dim_mismatch", "inconsistent vector dimension in batch"
+                        )
+                    blob.extend(pack_f16(vec))
+                now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+                with self._sync_lock:
+                    conn = self._connect()
+                    try:
+                        next_slot = (
+                            (self.vec_path.stat().st_size // (dim * 2))
+                            if self.vec_path.exists()
+                            else 0
+                        )
+                        updates = [
+                            (next_slot + idx, win_row) for idx, (win_row, _) in enumerate(chunk)
+                        ]
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                        fd = os.open(self.vec_path, flags, 0o600)
+                        try:
+                            os.write(fd, blob)
+                            os.fchmod(fd, 0o600)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        cur = conn.executemany(
+                            "UPDATE windows SET vec_slot = ? WHERE window_row = ? AND vec_slot < 0",
+                            updates,
+                        )
+                        conn.execute(
+                            "INSERT INTO meta(key, value) VALUES ('embed_dim', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (str(dim),),
+                        )
+                        conn.execute(
+                            "INSERT INTO meta(key, value) VALUES ('embed_recipe', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (recipe,),
+                        )
+                        conn.execute(
+                            "INSERT INTO meta(key, value) VALUES ('indexed_at', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (now_iso,),
+                        )
+                        conn.commit()
+                        total_embedded += int(cur.rowcount) if cur.rowcount >= 0 else len(updates)
+                    finally:
+                        conn.close()
+            return total_embedded
 
     def _window_allowed(
         self,
@@ -1225,9 +1303,15 @@ class V2SearchIndex:
             else:
                 ordered = list(lex_hits)
 
+            rerank_cfg = self.semantic_cfg.get("rerank")
+            rerank_top_n = (
+                max(1, min(RERANK_TOP_N, int(rerank_cfg.get("top_n", RERANK_TOP_N))))
+                if isinstance(rerank_cfg, dict)
+                else RERANK_TOP_N
+            )
             row_map: dict[int, sqlite3.Row] = {}
             if ordered:
-                top_ids = [win_row for win_row, _ in ordered[: max(bounded_limit, RERANK_TOP_N)]]
+                top_ids = [win_row for win_row, _ in ordered[: max(bounded_limit, rerank_top_n)]]
                 ph = ",".join("?" for _ in top_ids)
                 for row in conn.execute(
                     f"SELECT * FROM windows WHERE window_row IN ({ph})", tuple(top_ids)
@@ -1240,7 +1324,7 @@ class V2SearchIndex:
                 and self._has_reranker()
             )
             if should_rerank and ordered:
-                rerank_slice = ordered[:RERANK_TOP_N]
+                rerank_slice = ordered[:rerank_top_n]
                 docs = [
                     str(row_map[wr]["rendered_text"]) for wr, _ in rerank_slice if wr in row_map
                 ]
@@ -1252,7 +1336,7 @@ class V2SearchIndex:
                         key=lambda item: item[1],
                         reverse=True,
                     )
-                    ordered = reranked + ordered[RERANK_TOP_N:]
+                    ordered = reranked + ordered[rerank_top_n:]
                     retrieval_mode = "hybrid_reranked" if dense_active else "lexical_reranked"
                 except (V2Error, httpx.HTTPError, ValueError) as exc:
                     if rerank:

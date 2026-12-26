@@ -32,7 +32,7 @@ stdout 严格输出 UTF-8 JSONL（无命中时输出零行且退出码 `0`）；
 | `sightglass read <chat>` | 按时间正序输出消息，含 `v6.r2` `Name2Id` 归属、引用回复、有界转发 `<recordinfo>` 与附件元数据（`--limit`、`--hours`、`--around`、`--after`、`--before`、`--context 20`、`--speaker`、`--raw-urls`、`--refresh`） |
 | `sightglass search <query...>` | 对话窗口检索，默认 `--scope all` 同时覆盖私聊与群聊（`--chats`、`--days 30`、`--after`、`--before`、`--mode auto\|lexical\|hybrid\|semantic`、`--rerank`、`--window 3`、`--limit 30`、`--raw-urls`） |
 | `sightglass resource <msg_id>` | 命中私有 SHA-256 CAS，按需解码 V2 `.dat` 图片、提取 PDF/GB18030 文本、用 `SpeechAnalyzer` 转写 SILK 语音，并可通过 `--stage-dir DIR` 投递只读副本（`0400`）（`--index 0`、`--view meta\|path\|text\|preview`） |
-| `sightglass index` | 构建或增量更新本地 FTS5 与可选 `float16` 向量索引（`--days 90`、`--after`、`--chats`、`--embed`、`--rebuild`） |
+| `sightglass index` | 构建或增量更新本地 FTS5 与可选 `float16` 向量索引（`--days 90`、`--after`、`--chats`、`--embed`、`--embed-limit N`、`--rebuild`） |
 | `sightglass steward` | 启动常驻 APFS 快照发布器与 `query.sock` 代理（`--source-root`、`--keys-file`、`--interval 300`、`--once`） |
 
 ## 对话簇混合检索与隐私档位

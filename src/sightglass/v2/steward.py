@@ -189,6 +189,7 @@ def dispatch_request(
             after_ts=after_ts,
             chats=chats_set,
             embed=bool(args.get("embed", False)),
+            embed_limit=int(args["embed_limit"]) if args.get("embed_limit") is not None else None,
             rebuild=bool(args.get("rebuild", False)),
         )
         warnings = list(receipt.pop("warnings", []))
@@ -308,6 +309,14 @@ class StewardService:
         )
         self.search_index = V2SearchIndex(home, config=self.config)
         self.last_refresh_error: str | None = None
+        self.last_embed_error: str | None = None
+        self._config_override = config_override is not None
+        self._config_mtime_ns: int | None = None
+        if not self._config_override:
+            try:
+                self._config_mtime_ns = self.home.config_path.stat().st_mtime_ns
+            except OSError:
+                self._config_mtime_ns = None
         self.publisher = (
             SnapshotPublisher(
                 home,
@@ -356,7 +365,49 @@ class StewardService:
         self._server_sock = srv
         return srv
 
+    def _maybe_reload_config(self) -> None:
+        if self._config_override:
+            return
+        try:
+            mtime_ns = self.home.config_path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime_ns == self._config_mtime_ns:
+            return
+        try:
+            loaded = load_v2_config(self.home)
+        except (V2Error, OSError):
+            return
+        self.config = loaded
+        self.search_index.update_config(loaded)
+        self._config_mtime_ns = mtime_ns
+
+    def _background_embed_once_safe(self) -> None:
+        self._maybe_reload_config()
+        sem = self.config.get("semantic")
+        embed_cfg = sem.get("embed") if isinstance(sem, dict) else None
+        if not isinstance(embed_cfg, dict) or not embed_cfg.get("endpoint"):
+            return
+        bg_batch = int(embed_cfg.get("background_batch", 0) or 0)
+        if bg_batch <= 0 or self._stop_event.is_set():
+            return
+        bg_days = int(embed_cfg.get("background_days", 30) or 30)
+        after_ts = int(time.time() - bg_days * 86400) if bg_days > 0 else None
+        try:
+            self.search_index.sync_windows(
+                self.engine,
+                after_ts=after_ts,
+                embed=True,
+                embed_limit=bg_batch,
+            )
+            self.last_embed_error = None
+        except V2Error as exc:
+            self.last_embed_error = exc.code
+        except Exception as exc:
+            self.last_embed_error = type(exc).__name__
+
     def _dispatch(self, request: dict[str, Any], conn: socket.socket) -> None:
+        self._maybe_reload_config()
         if bool(request.get("refresh", False)):
             self.refresh_snapshot()
         rows, warnings = dispatch_request(
@@ -437,8 +488,10 @@ class StewardService:
     def _refresh_loop(self, *, run_immediately: bool = False) -> None:
         if run_immediately and not self._stop_event.is_set():
             self._refresh_once_safe()
+            self._background_embed_once_safe()
         while not self._stop_event.wait(self.interval_seconds):
             self._refresh_once_safe()
+            self._background_embed_once_safe()
 
     def start(
         self,

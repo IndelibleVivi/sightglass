@@ -32,7 +32,8 @@ def _try_broker(
     sock_path = home.socket_path
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        timeout = 300.0 if request.get("op") in {"index", "resource", "search"} else 60.0
+        op = request.get("op")
+        timeout = 600.0 if op == "index" else (300.0 if op in {"resource", "search"} else 60.0)
         client.settimeout(timeout)
         client.connect(str(sock_path))
     except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError):
@@ -278,6 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--after", default=None)
     p_index.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
     p_index.add_argument("--embed", action="store_true")
+    p_index.add_argument("--embed-limit", type=int, default=None)
     p_index.add_argument("--rebuild", action="store_true")
 
     p_steward = sub.add_parser(
@@ -344,6 +346,7 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "after": args.after,
             "chats": chats,
             "embed": bool(args.embed),
+            "embed_limit": args.embed_limit,
             "rebuild": bool(args.rebuild),
         }
     return {"op": cmd, "refresh": refresh, "profile": profile, "args": req_args}
