@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import V2_VERSION
+from .compact import compact_rows, query_args
 from .config import KeyStore, V2Home, load_v2_config, passwd_socket_path
 from .engine import V2Engine
 from .errors import V2Error, emit_jsonl, emit_stderr_error, emit_stderr_warning
@@ -215,15 +216,13 @@ def execute_request(
     return _execute_mode_b(home, request, socket_blocked="permission_denied" in connect_errors)
 
 
-def _run_mode_b(
-    home: V2Home,
-    request: dict[str, Any],
+def _emit_rows(
+    rows: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
     *,
     stdout: TextIO,
     stderr: TextIO,
-    socket_blocked: bool = False,
 ) -> int:
-    rows, warnings = _execute_mode_b(home, request, socket_blocked=socket_blocked)
     for warn in warnings:
         extra = {k: v for k, v in warn.items() if k not in {"warning", "message"}}
         emit_stderr_warning(
@@ -259,9 +258,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--diagnostic", action="store_true")
 
     p_sessions = sub.add_parser("sessions", help="List recent direct and group conversations")
-    p_sessions.add_argument("--limit", type=int, default=20)
+    p_sessions.add_argument("--limit", type=int, default=None)
     p_sessions.add_argument("--kind", choices=("all", "direct", "group"), default="all")
     p_sessions.add_argument("--refresh", action="store_true")
+    p_sessions.add_argument(
+        "--compact", action="store_true", help="Omit raw IDs and default to 8 chats"
+    )
 
     p_contacts = sub.add_parser("contacts", help="Search contacts without merging homonyms")
     p_contacts.add_argument("--query", default=None)
@@ -271,15 +273,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_read = sub.add_parser("read", help="Read messages chronologically from one conversation")
     p_read.add_argument("chat")
-    p_read.add_argument("--limit", type=int, default=100)
+    p_read.add_argument("--limit", type=int, default=None)
     p_read.add_argument("--hours", type=float, default=None)
     p_read.add_argument("--around", default=None)
     p_read.add_argument("--after", default=None)
     p_read.add_argument("--before", default=None)
-    p_read.add_argument("--context", type=int, default=20)
+    p_read.add_argument("--context", type=int, default=None)
     p_read.add_argument("--speaker", default=None)
     p_read.add_argument("--raw-urls", action="store_true")
     p_read.add_argument("--refresh", action="store_true")
+    p_read.add_argument(
+        "--compact",
+        action="store_true",
+        help="Group messages in one JSONL row with previews (default 20, context 3)",
+    )
 
     p_res = sub.add_parser(
         "resource", help="Resolve, decode, transcribe, or stage a message attachment"
@@ -302,10 +309,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode", choices=("auto", "lexical", "hybrid", "semantic"), default="auto"
     )
     p_search.add_argument("--rerank", action="store_true")
-    p_search.add_argument("--window", type=int, default=3)
-    p_search.add_argument("--limit", type=int, default=30)
+    p_search.add_argument("--window", type=int, default=None)
+    p_search.add_argument("--limit", type=int, default=None)
     p_search.add_argument("--raw-urls", action="store_true")
     p_search.add_argument("--refresh", action="store_true")
+    p_search.add_argument(
+        "--compact",
+        action="store_true",
+        help="Show short hits with focus IDs (default 5, window 1)",
+    )
 
     p_index = sub.add_parser("index", help="Build or update local dialogue-window search index")
     p_index.add_argument("--days", type=int, default=90)
@@ -382,6 +394,8 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "embed_limit": args.embed_limit,
             "rebuild": bool(args.rebuild),
         }
+    if hasattr(args, "compact"):
+        req_args = query_args(cmd, compact=args.compact, **req_args)
     return {"op": cmd, "refresh": refresh, "profile": profile, "args": req_args}
 
 
@@ -413,6 +427,10 @@ def run_cli(
             svc.serve_forever()
             return 0
         request = _request_from_args(args)
+        if getattr(args, "compact", False):
+            rows, warnings = execute_request(home, request)
+            rows = compact_rows(args.command, rows, request["args"])
+            return _emit_rows(rows, warnings, stdout=out, stderr=err)
         connect_errors: list[str] = []
         broker_rc = _try_broker(
             home,
@@ -423,13 +441,10 @@ def run_cli(
         )
         if broker_rc is not None:
             return broker_rc
-        return _run_mode_b(
-            home,
-            request,
-            stdout=out,
-            stderr=err,
-            socket_blocked="permission_denied" in connect_errors,
+        rows, warnings = _execute_mode_b(
+            home, request, socket_blocked="permission_denied" in connect_errors
         )
+        return _emit_rows(rows, warnings, stdout=out, stderr=err)
     except V2Error as exc:
         emit_stderr_error(exc, err)
         return exc.exit_code

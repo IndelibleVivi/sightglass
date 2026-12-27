@@ -9,10 +9,33 @@
 | Tool | Parameters | Response shape |
 | --- | --- | --- |
 | `wechat_status` | `diagnostic: bool = False` | `{"items": [status_obj], "warnings": [...]}` |
-| `wechat_sessions` | `limit: int = 20`, `kind: "all" \| "direct" \| "group" = "all"`, `refresh: bool = False` | `{"items": [session_row, ...], "warnings": [...]}` |
-| `wechat_read` | `chat: str`, `limit: int = 100`, `hours: float \| None = None`, `around: str \| None = None`, `after: str \| None = None`, `before: str \| None = None`, `context: int = 20`, `speaker: str \| None = None`, `raw_urls: bool = False`, `refresh: bool = False` | `{"items": [message_row, ...], "warnings": [...]}` |
-| `wechat_search` | `query: str`, `scope: "all" \| "groups" \| "direct" = "all"`, `chats: list[str] \| None = None`, `days: int = 30`, `after: str \| None = None`, `before: str \| None = None`, `mode: "auto" \| "lexical" \| "hybrid" \| "semantic" = "auto"`, `rerank: bool = False`, `window: int = 3`, `limit: int = 30`, `raw_urls: bool = False`, `refresh: bool = False` | `{"items": [window_hit, ...], "warnings": [...]}` |
+| `wechat_sessions` | `limit: int \| None = None`, `kind: "all" \| "direct" \| "group" = "all"`, `refresh: bool = False`, `compact: bool = True` | `{"items": [session_row, ...], "warnings": [...]}` |
+| `wechat_read` | `chat: str`, `limit: int \| None = None`, `hours: float \| None = None`, `around: str \| None = None`, `after: str \| None = None`, `before: str \| None = None`, `context: int \| None = None`, `speaker: str \| None = None`, `raw_urls: bool = False`, `refresh: bool = False`, `compact: bool = True` | `{"items": [chat_page], "warnings": [...]}` |
+| `wechat_search` | `query: str`, `scope: "all" \| "groups" \| "direct" = "all"`, `chats: list[str] \| None = None`, `days: int = 30`, `after: str \| None = None`, `before: str \| None = None`, `mode: "auto" \| "lexical" \| "hybrid" \| "semantic" = "auto"`, `rerank: bool = False`, `window: int \| None = None`, `limit: int \| None = None`, `raw_urls: bool = False`, `refresh: bool = False`, `compact: bool = True` | `{"items": [window_hit, ...], "warnings": [...]}` |
 | `wechat_resource` | `msg_id: str`, `index: int = 0`, `view: "meta" \| "path" \| "text" \| "preview" = "meta"`, `stage_dir: str \| None = None` | `{"items": [resource_obj], "warnings": [...]}` |
+
+## Compact and full results
+
+The table above shows the default successful shapes. Every tool returns the same object as single-line JSON text and as `structuredContent`. Empty queries return `items: []` with any warnings, including search coverage when available.
+
+The three reading tools default to `compact=true`. For clients that expect the original rows, pass `compact=false` on each call. CLI and SSH default to full rows and accept `--compact` for the same views. An omitted or null size uses the selected default. Explicit sizes, including zero for `context` or `window`, take precedence within the caller's profile limits.
+
+| Tool | Compact default | Full default |
+| --- | --- | --- |
+| `wechat_sessions` | 8 chats, omit `raw_id` | 20 chats, include `raw_id` |
+| `wechat_read` | 20 messages in one chat page, or 3 on each side of `around` | 100 individual message rows, or 20 on each side of `around` |
+| `wechat_search` | 5 hits, up to 1 neighbor on each side | 30 hits, up to 3 neighbors on each side |
+
+### Following a hit
+
+1. Pick a search hit. Each compact hit contains `chat_id`, `chat`, `kind`, `focus_msg_id`, `retrieval_mode` and `messages`. The first hit carries `coverage`. Later hits omit matching coverage. The focus ID survives even if the search index can no longer resolve the messages. Full hits also include the window bounds, score, coverage and `read_around`.
+2. Call `wechat_read` with the hit's `chat_id` as `chat` and `focus_msg_id` as `around`. A compact page groups the conversation's `chat_id`, `chat` and chronological `messages`. Each message includes `time`, `sender`, `sender_id` and `text`. An omitted `kind` means plain text. Links retain the display URL, authorized raw URL, description and source name when present. Replies, bounded forwards and attachment descriptors stay with their message.
+3. For a precise follow-up, use `msg_id`. Search messages always carry it. A compact read can omit it for short, ordinary text between two messages with different timestamps from its own. In that case use `time` for nearby context. Ties, page edges, speaker-filtered reads, `around` windows, attachments and previews retain IDs. Use full rows for durable message references.
+4. If `truncated` is true on a message (over 1,024 characters) or its `reply_to` (over 256), retrieve the enclosing message with the call below. Use that message's ID even if the original quoted message has no ID. For attachments, pass `msg_id` and the descriptor's `index` to `wechat_resource`.
+
+```json
+{"chat":"<chat_id>","around":"<msg_id>","context":0,"compact":false}
+```
 
 ## Error handling & URL policy
 

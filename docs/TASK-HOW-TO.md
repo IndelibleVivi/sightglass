@@ -18,6 +18,8 @@ Read WeChat via `<account_home>/.local/bin/sightglass` (UTF-8 JSONL on stdout). 
 
 ## 2. Plain-language workflow / 常用连招
 
+先用 `sightglass sessions --compact` 查看最近 8 个会话，或用 `sightglass search "关键词" --compact` 看前 5 个命中。用命中的 `chat_id` 和 `focus_msg_id` 执行 `sightglass read <chat_id> --around <focus_msg_id> --compact`，可在一行 JSONL 的 `messages` 里看到锚点及前后各 3 条。若正文或引用标有 `truncated`，用 `sightglass read <chat_id> --around <msg_id> --context 0` 取回这条消息。附件沿用消息的 `msg_id` 和 `resources` 里的 `index`。
+
 | What you want / 你怎么说 | Command the agent runs / 背后执行 | Notes / 说明 |
 | --- | --- | --- |
 | 最近哪些会话在聊、找「友人甲」或「读书群」 | `sightglass sessions --limit 15`<br>`sightglass contacts --query "友人甲"`<br>`sightglass groups --query "读书群"` | 同名联系人/群聊不会合并；遇重名直接取返回的 `sgchat_...` 作为后续选择器。 |
@@ -27,7 +29,7 @@ Read WeChat via `<account_home>/.local/bin/sightglass` (UTF-8 JSONL on stdout). 
 
 ## 3. Optional MCP bridge / MCP 客户端接入
 
-If a host client only supports MCP tools instead of shell commands, register `$HOME/.local/bin/sightglass-mcp` as a stateless stdio server (optionally pinned with `--profile <name>`). It exposes the same keyless path via five read-only tools: `wechat_status`, `wechat_sessions`, `wechat_read`, `wechat_search`, and `wechat_resource`. See [MCP-CONTRACT.md](MCP-CONTRACT.md).
+If a host client only supports MCP tools instead of shell commands, register `$HOME/.local/bin/sightglass-mcp` as a stateless stdio server (optionally pinned with `--profile <name>`). It exposes the same keyless path via five read-only tools: `wechat_status`, `wechat_sessions`, `wechat_read`, `wechat_search`, and `wechat_resource`. Sessions, reads and searches default to the CLI's `--compact` view. Set `compact=false` to request full rows. Pass the hit's `chat_id` and `focus_msg_id` to `wechat_read` as `chat` and `around`. See [MCP-CONTRACT.md](MCP-CONTRACT.md).
 
 ## 4. Common status & error codes / 常见状态速查
 

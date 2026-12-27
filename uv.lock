@@ -872,7 +872,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=45,<51" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "imageio-ffmpeg", marker = "extra == 'macos-wechat'", specifier = ">=0.6,<1" },
-    { name = "mcp", extras = ["cli"], specifier = ">=1.0.0,<2" },
+    { name = "mcp", extras = ["cli"], specifier = ">=1.22.0,<2" },
     { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin' and extra == 'macos-wechat'", specifier = ">=10,<13" },
     { name = "pyobjc-framework-security", marker = "sys_platform == 'darwin' and extra == 'macos-wechat'", specifier = ">=10,<13" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.400,<2" },

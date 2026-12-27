@@ -35,6 +35,12 @@ Stdout emits strict UTF-8 JSONL (zero rows and exit `0` when nothing matches). E
 | `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90`, `--after`, `--chats`, `--embed`, `--embed-limit N`, `--rebuild`) |
 | `sightglass steward` | Run the resident APFS snapshot publisher and `query.sock` broker (`--source-root`, `--keys-file`, `--interval 300`, `--once`) |
 
+### Short reads for agents
+
+Use `sightglass sessions --compact` for 8 recent chats, `sightglass read <chat_id> --compact` for 20 messages in one JSONL row, or `sightglass search "project" --compact` for 5 hits with one neighbor on each side. Expand a hit with `sightglass read <chat_id> --around <focus_msg_id> --context 3`. For a single full message or quote, use its enclosing message's `msg_id` with `--context 0`.
+
+CLI and SSH default to full JSONL rows. The [MCP bridge](docs/MCP-CONTRACT.md) defaults to compact results for these three tools. Set `compact=false` for the original per-row format and limits. Explicit limits override either default.
+
 ## Dialogue-window hybrid search & privacy
 
 Instead of embedding isolated one-line bubbles, Sightglass slices messages into overlapping dialogue windows (20-minute gap break, 8–15 messages / ~800 chars, 2-message overlap) indexed with CJK 1/2/3-gram + ASCII FTS5 tokens and optional normalized `float16` vectors scanned via Apple Silicon Accelerate (`vImage` + `cblas_sgemv`) with portable fallback. Hybrid results fuse lexical and dense ranks with RRF and optional cross-encoder reranking; missing vectors or rerankers degrade explicitly to `lexical_only`.

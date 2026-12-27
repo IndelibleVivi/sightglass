@@ -79,6 +79,8 @@ stdout 严格只输出 UTF-8 JSONL（每行一条完整 JSON 对象）；查询�
 
 ### 2.2 子命令接口
 
+下表列出 CLI 的默认完整输出。会话、阅读和搜索也支持下节的 `--compact`。
+
 | 命令 | 关键参数 | 行为与输出契约 |
 | --- | --- | --- |
 | `sightglass status` | `[--diagnostic]` | 报告快照状态（`published_at`、`checked_at`、`latest_file_at`、`stale`）、分片密钥可读性（`verified_shards`、`unreadable_shards`）、微信 bundle 版本（仅作诊断信息，不阻断已验证分片）、Broker 在线状态、CAS 占用与本地语义索引覆盖范围。 |
@@ -88,6 +90,14 @@ stdout 严格只输出 UTF-8 JSONL（每行一条完整 JSON 对象）；查询�
 | `sightglass read <chat>` | `[--limit 100] [--hours H] [--around TS_OR_MSG_ID] [--after TS] [--before TS] [--context 20] [--speaker WHO] [--raw-urls] [--refresh]` | 按时间正序输出指定会话消息。`--around` 以时间戳或 `sgmsg_...` ID 为锚点向前后各取 `--context` 条，解决大群搜索后无法展开后续讨论的问题；`--speaker` 按已验证成员身份过滤；私聊优先依据同分片 `Name2Id` 映射判断发送方，无法核实时保持未解析状态而不误标为本人。每行固定输出 `time`、`msg_id`、`chat_id`、`chat`、`sender_id`、`sender`、`kind`、`text`，存在时附带 `reply_to`、有界 `forwarded_items` 与 `resources` 数组（绝不丢弃附件元数据）。 |
 | `sightglass search <query...>` | `[--scope all\|groups\|direct] [--chats A,B] [--days 30] [--after TS] [--before TS] [--mode auto\|lexical\|hybrid\|semantic] [--rerank] [--window 3] [--limit 30] [--raw-urls]` | **默认 `--scope all`，同时覆盖私聊与群聊**（避免静默漏掉私聊）。返回按相关性排序的命中窗口，每行含 `chat_id`、`chat`、`focus_msg_id`、`window_start`、`window_end`、`score`、`retrieval_mode`、窗口内消息列表以及可直接复用的 `read_around` 建议参数。无结果不等于全历史不存在，stderr 或诊断元数据须保留时间窗与索引覆盖信息。 |
 | `sightglass resource <msg_id>` | `[--index 0] [--view meta\|path\|text\|preview] [--stage-dir DIR]` | 按消息与序号解析附件。命中私有 CAS（`~/.sightglass/cas/sha256/...`）时直接复用；冷附件由 Steward 按需从 `msg/file`、V2 `.dat`（`msg/attach`）解码或经 macOS `SpeechAnalyzer` 将 SILK 语音转为带标注的文本派生结果。`--stage-dir DIR` 将只读副本克隆或复制到调用方获准访问的沙盒目录，供无家目录权限的任务读取 PDF 或图片。 |
+
+### 2.3 精简阅读
+
+CLI 与 SSH 的 `sessions`、`read`、`search` 可传 `--compact`。[MCP 对应工具](MCP-CONTRACT.md) 默认启用精简阅读，传 `compact=false` 可取回上表的完整结构和默认数量。显式传入的 `limit`、`context`、`window` 优先，`context=0` 和 `window=0` 可单独取锚点。客户端在查询前选择数量，收到结果后再精简已授权的字段。两种模式沿用相同的 profile、URL 策略和告警。
+
+- `sessions` 默认取 8 个会话，省略 `raw_id`，保留 `chat_id`。
+- `read` 默认取最近 20 条，指定 `around` 时取锚点及前后各 3 条。有结果时以一行 JSONL 返回 `chat_id`、`chat` 和按时间正序排列的 `messages`。普通文本省略 `kind`。在未指定 `around` 或 `speaker` 的连续读取中，若一条短文本与前后两条消息的时间戳均不同，可用 `time` 回看附近对话。其余消息保留 `msg_id`，包括同秒消息、首尾、附件和长消息。正文和引用分别预览前 1024、256 个字符，超出时在对应对象标 `truncated: true`。用完整模式对承载该内容的消息 ID 做 `around` 查询即可取回完整记录。
+- `search` 默认取前 5 个窗口及命中前后各 1 条消息，保留 `chat_id`、`focus_msg_id`、检索模式和每条消息的 ID。与首条相同的 `coverage` 只输出一次。零命中时 CLI 仍输出零行。
 
 ---
 

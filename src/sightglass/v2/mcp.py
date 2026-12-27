@@ -5,13 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
 from .cli import execute_request
+from .compact import compact_rows, query_args
 from .config import V2Home
 from .errors import V2Error
+
+# Keep FastMCP's object schema while controlling the text rendering ourselves.
+_Result = Annotated[CallToolResult, dict[str, Any]]
 
 
 def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) -> FastMCP:
@@ -20,51 +25,66 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
     pinned_profile = profile or os.environ.get("SIGHTGLASS_PROFILE") or None
     server = FastMCP("sightglass")
 
-    def _call(op: str, *, refresh: bool = False, **kwargs: Any) -> dict[str, Any]:
-        req = {"op": op, "refresh": refresh, "profile": pinned_profile, "args": kwargs}
+    def _call(op: str, *, compact: bool = False, refresh: bool = False, **kwargs: Any) -> _Result:
+        args = query_args(op, compact=compact, **kwargs)
+        req = {"op": op, "refresh": refresh, "profile": pinned_profile, "args": args}
         try:
             rows, warnings = execute_request(resolved_home, req)
         except V2Error as exc:
             payload = {"error": exc.code, "message": exc.message, "details": exc.details}
             raise RuntimeError(json.dumps(payload, ensure_ascii=False)) from exc
-        return {"items": rows, "warnings": warnings}
+        if compact:
+            rows = compact_rows(op, rows, args)
+        payload = {"items": rows, "warnings": warnings}
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)], structuredContent=payload
+        )
 
     @server.tool(
         name="wechat_status",
         description="Report snapshot freshness, shard status, broker state, and index coverage.",
     )
-    def wechat_status(diagnostic: bool = False) -> dict[str, Any]:
+    def wechat_status(diagnostic: bool = False) -> _Result:
         return _call("status", diagnostic=diagnostic)
 
     @server.tool(
         name="wechat_sessions",
-        description="List recent direct and group WeChat conversations.",
+        description="List 8 recent chats. Read by chat_id. compact=false for full rows (20).",
     )
     def wechat_sessions(
-        limit: int = 20,
+        limit: int | None = None,
         kind: Literal["all", "direct", "group"] = "all",
         refresh: bool = False,
-    ) -> dict[str, Any]:
-        return _call("sessions", refresh=refresh, limit=limit, kind=kind)
+        compact: bool = True,
+    ) -> _Result:
+        return _call("sessions", compact=compact, refresh=refresh, limit=limit, kind=kind)
 
     @server.tool(
         name="wechat_read",
-        description="Read messages from one conversation, optionally around an anchor.",
+        description=(
+            "Read 20 messages or 3 each side of around (msg_id or time). Use msg_id for "
+            "attachments. To expand a truncated message or quote, pass compact=false, "
+            "around=the enclosing msg_id and context=0. Full reads default to 100 messages "
+            "or 20 on each side."
+        ),
     )
     def wechat_read(
         chat: str,
-        limit: int = 100,
+        limit: int | None = None,
         hours: float | None = None,
         around: str | None = None,
         after: str | None = None,
         before: str | None = None,
-        context: int = 20,
+        context: int | None = None,
         speaker: str | None = None,
         raw_urls: bool = False,
         refresh: bool = False,
-    ) -> dict[str, Any]:
+        compact: bool = True,
+    ) -> _Result:
         return _call(
             "read",
+            compact=compact,
             refresh=refresh,
             chat=chat,
             limit=limit,
@@ -79,7 +99,11 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
 
     @server.tool(
         name="wechat_search",
-        description="Search dialogue windows across direct and group chats (default scope: all).",
+        description=(
+            "Search direct and group chats (5 hits, 1 neighbor each side). Use chat_id "
+            "and focus_msg_id as chat and around in wechat_read. compact=false for "
+            "full hits (30, window 3)."
+        ),
     )
     def wechat_search(
         query: str,
@@ -90,13 +114,15 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
         before: str | None = None,
         mode: Literal["auto", "lexical", "hybrid", "semantic"] = "auto",
         rerank: bool = False,
-        window: int = 3,
-        limit: int = 30,
+        window: int | None = None,
+        limit: int | None = None,
         raw_urls: bool = False,
         refresh: bool = False,
-    ) -> dict[str, Any]:
+        compact: bool = True,
+    ) -> _Result:
         return _call(
             "search",
+            compact=compact,
             refresh=refresh,
             query=query,
             scope=scope,
@@ -120,7 +146,7 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
         index: int = 0,
         view: Literal["meta", "path", "text", "preview"] = "meta",
         stage_dir: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> _Result:
         return _call("resource", msg_id=msg_id, index=index, view=view, stage_dir=stage_dir)
 
     return server

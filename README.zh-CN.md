@@ -35,6 +35,12 @@ stdout 严格输出 UTF-8 JSONL（无命中时输出零行且退出码 `0`）；
 | `sightglass index` | 构建或增量更新本地 FTS5 与可选 `float16` 向量索引（`--days 90`、`--after`、`--chats`、`--embed`、`--embed-limit N`、`--rebuild`） |
 | `sightglass steward` | 启动常驻 APFS 快照发布器与 `query.sock` 代理（`--source-root`、`--keys-file`、`--interval 300`、`--once`） |
 
+### Agent 快速阅读
+
+用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息，`sightglass search "项目" --compact` 看前 5 个命中及其前后各 1 条消息。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中。只需一条消息或其中的完整引用时，传入这条消息本身的 `msg_id`，把 `--context` 设为 `0`。
+
+CLI 和 SSH 默认逐行输出完整记录。[MCP 桥接](docs/MCP-CONTRACT.md) 的这三个工具默认返回精简结果，传 `compact=false` 恢复原来的逐行结构和数量。两种模式均优先采用显式指定的数量。
+
 ## 对话簇混合检索与隐私档位
 
 按 20 分钟间隔切分、8–15 条消息（约 800 字）重叠 2 条的对话窗口建索引：词法通道使用中文 1/2/3-gram + ASCII FTS5，稠密通道将归一化 `float16` 向量经 Apple Silicon Accelerate（`vImage` + `cblas_sgemv`）全量扫描（附可移植回退），以 RRF 融合并支持可选交叉编码器重排。向量索引或重排器不可用时明确降级为 `lexical_only`。

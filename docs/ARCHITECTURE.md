@@ -14,6 +14,7 @@ Sightglass v2 collapses the retired v0.4 dual-host (`Mac Edge + Linux Core` / `w
 | `v2/search.py` | 20-min / 8–15-msg / 2-msg-overlap window slicer, FTS5 CJK 1/2/3-gram + ASCII BM25, `float16` vectors (Accelerate SIMD + portable fallback), RRF, optional reranker, 3-tier egress guard |
 | `v2/steward.py` | Periodic snapshot refresh, optional `SourceAccessLease`, owner-only `query.sock` broker (`0600`, peer-UID check) |
 | `v2/cli.py`, `v2/ssh_readonly.py`, `v2/mcp.py` | Stateless JSONL CLI, non-shell SSH `ForceCommand`, and `< 200`-line 5-tool stdio MCP bridge |
+| `v2/compact.py` | Shared client defaults for sessions, reads and search. Projects authorized rows into [compact results](MCP-CONTRACT.md) after retrieval. Only query parameters such as `limit` and `window` reach the broker. |
 | `runtime/secrets.py`, `runtime/source_access.py` | Keychain interface and macOS bookmark lease protocol v3 |
 | `source/macos_wechat/{keys,image_index,media_index}.py` | Page-1 HMAC verifier, `message_resource.db`/`hardlink.db` image index, `media_*.db` voice locator |
 | `resources/{processors,v2}.py`, `voice/{apple,decoder,_decode_child,subprocess}.py` | MIME sniffing, strict UTF-8/UTF-16/GB18030 decoder, V2 `.dat` decryptor, bounded SILK child & Swift `SpeechAnalyzer` wrapper |
