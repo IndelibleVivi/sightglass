@@ -40,6 +40,8 @@ jobs:
           tests.unit.test_v2_core
           tests.unit.test_v2_search
           tests.unit.test_v2_adapters
+          tests.unit.test_v2_compact
+          tests.unit.test_v2_compact_cli
           tests.unit.test_v2_decoder
           tests.unit.test_source_access
           tests.unit.test_voice_decode

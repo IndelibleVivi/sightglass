@@ -9,6 +9,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest import mock
 
@@ -302,22 +303,21 @@ class KeylessBrokerTests(unittest.TestCase):
             svc = StewardService(home, keys_override=KeyStore(db_keys={}), config_override={})
             svc.start()
             try:
-                with mock.patch("sightglass.v2.steward._peer_uid", return_value=os.geteuid() + 1):
-                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                with (
+                    mock.patch(
+                        "sightglass.v2.steward._peer_uid", return_value=os.geteuid() + 1
+                    ) as peer_uid,
+                    mock.patch.object(svc, "_dispatch", wraps=svc._dispatch) as dispatch,
+                    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock,
+                ):
+                    sock.settimeout(3.0)
                     sock.connect(str(home.socket_path))
-                    sock.sendall(b'{"op":"status","args":{}}\n')
-                    done = threading.Event()
-                    received: list[bytes] = []
-
-                    def reader() -> None:
-                        received.append(sock.recv(4096))
-                        done.set()
-
-                    t = threading.Thread(target=reader, daemon=True)
-                    t.start()
-                    self.assertTrue(done.wait(timeout=3.0))
-                    self.assertEqual(received[0], b"")
-                    sock.close()
+                    # Closing before reading the request can reset the socket on Linux.
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        sock.sendall(b'{"op":"status","args":{}}\n')
+                        self.assertEqual(sock.recv(4096), b"")
+                    peer_uid.assert_called_once()
+                    dispatch.assert_not_called()
             finally:
                 svc.stop()
 
