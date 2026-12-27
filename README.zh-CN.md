@@ -39,6 +39,8 @@ stdout 严格输出 UTF-8 JSONL（无命中时输出零行且退出码 `0`）；
 
 用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息，`sightglass search "项目" --compact` 看前 5 个命中及其前后各 1 条消息。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中。只需一条消息或其中的完整引用时，传入这条消息本身的 `msg_id`，把 `--context` 设为 `0`。
 
+每个精简结果的 `messages` 数组独立解读，省略的 `sender_id` 沿用上一条。短文本若省略了 `msg_id`，把它的 `time` 传给 `--around` 即可找回 ID。搜索命中可直接用 `focus_msg_id` 展开。
+
 CLI 和 SSH 默认逐行输出完整记录。[MCP 桥接](docs/MCP-CONTRACT.md) 的这三个工具默认返回精简结果，传 `compact=false` 恢复原来的逐行结构和数量。两种模式均优先采用显式指定的数量。
 
 ## 对话簇混合检索与隐私档位

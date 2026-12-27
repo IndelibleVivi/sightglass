@@ -29,7 +29,7 @@ from .config import CallerProfile, V2Home
 from .engine import ConversationEntry, RawMessageRecord, V2Engine
 from .errors import V2Error
 from .ids import format_timestamp, parse_timestamp
-from .parser import parse_v2_message
+from .parser import clean_index_text, parse_v2_message
 
 WINDOW_GAP_SECONDS = 20 * 60
 WINDOW_MIN_MESSAGES = 8
@@ -885,7 +885,7 @@ class V2SearchIndex:
             total_embedded = 0
             for offset in range(0, len(eligible), step):
                 chunk = eligible[offset : offset + step]
-                vectors = self._encode_texts([text for _, text in chunk], is_query=False)
+                vectors = self._encode_texts([clean_index_text(text) for _, text in chunk])
                 if len(vectors) != len(chunk):
                     raise V2Error("semantic_unavailable", "embedding count mismatch")
                 vec_dim = len(vectors[0])
@@ -1186,6 +1186,7 @@ class V2SearchIndex:
         window: int = 3,
         limit: int = 30,
         raw_urls: bool = False,
+        time_hints: bool = False,
         auto_sync: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         q_text = str(query or "").strip()
@@ -1326,7 +1327,9 @@ class V2SearchIndex:
             if should_rerank and ordered:
                 rerank_slice = ordered[:rerank_top_n]
                 docs = [
-                    str(row_map[wr]["rendered_text"]) for wr, _ in rerank_slice if wr in row_map
+                    clean_index_text(str(row_map[wr]["rendered_text"]))
+                    for wr, _ in rerank_slice
+                    if wr in row_map
                 ]
                 valid_wrs = [wr for wr, _ in rerank_slice if wr in row_map]
                 try:
@@ -1384,6 +1387,7 @@ class V2SearchIndex:
                             around=focus_id,
                             context=window,
                             raw_urls=allow_raw,
+                            time_hints=time_hints,
                         )
                     except V2Error:
                         hydrated = []

@@ -16,6 +16,7 @@
 ## URL redaction, ACLs & semantic privacy
 
 - Ordinary reads strip URL credentials, ports, queries, and fragments; `--raw-urls` requires both explicit caller flag and `allow_raw_urls: true` in the caller profile.
+- Quoted native media and system notices expose display labels or readable text in both reading modes, including with `--raw-urls`. New search windows use the same parser. Before embedding or reranking, Sightglass also filters native XML fragments from previously indexed text in memory. Existing local index files may still contain older renderings.
 - Named non-owner profiles default to `mode: "allowlist"`, `allow_raw_urls: false`, and `max_limit: 200`. Denylists override allowlists.
 - Semantic embedding and reranking enforce three privacy tiers (`validate_endpoint_tier` in `src/sightglass/v2/search.py`): `tier1` requires loopback, `tier2` requires loopback/private/tailnet, and `tier3` requires exact chat membership in `semantic.egress_allowlist`.
 

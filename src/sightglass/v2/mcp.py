@@ -63,8 +63,10 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
     @server.tool(
         name="wechat_read",
         description=(
-            "Read 20 messages or 3 each side of around (msg_id or time). Use msg_id for "
-            "attachments. To expand a truncated message or quote, pass compact=false, "
+            "Read 20 messages or 3 each side of around (msg_id or time). In compact "
+            "results a missing sender_id repeats the previous sender's ID on this page. "
+            "Use time as around to recover an omitted msg_id. For attachments use msg_id. "
+            "To expand a truncated message or quote, pass compact=false, "
             "around=the enclosing msg_id and context=0. Full reads default to 100 messages "
             "or 20 on each side."
         ),
@@ -101,7 +103,9 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
         name="wechat_search",
         description=(
             "Search direct and group chats (5 hits, 1 neighbor each side). Use chat_id "
-            "and focus_msg_id as chat and around in wechat_read. compact=false for "
+            "and focus_msg_id as chat and around in wechat_read. Within each hit, "
+            "an omitted sender_id repeats the previous one. Use time for a missing msg_id. "
+            "compact=false for "
             "full hits (30, window 3)."
         ),
     )

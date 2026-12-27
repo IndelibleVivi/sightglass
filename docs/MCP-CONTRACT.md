@@ -29,13 +29,15 @@ The three reading tools default to `compact=true`. For clients that expect the o
 ### Following a hit
 
 1. Pick a search hit. Each compact hit contains `chat_id`, `chat`, `kind`, `focus_msg_id`, `retrieval_mode` and `messages`. The first hit carries `coverage`. Later hits omit matching coverage. The focus ID survives even if the search index can no longer resolve the messages. Full hits also include the window bounds, score, coverage and `read_around`.
-2. Call `wechat_read` with the hit's `chat_id` as `chat` and `focus_msg_id` as `around`. A compact page groups the conversation's `chat_id`, `chat` and chronological `messages`. Each message includes `time`, `sender`, `sender_id` and `text`. An omitted `kind` means plain text. Links retain the display URL, authorized raw URL, description and source name when present. Replies, bounded forwards and attachment descriptors stay with their message.
-3. For a precise follow-up, use `msg_id`. Search messages always carry it. A compact read can omit it for short, ordinary text between two messages with different timestamps from its own. In that case use `time` for nearby context. Ties, page edges, speaker-filtered reads, `around` windows, attachments and previews retain IDs. Use full rows for durable message references.
+2. Call `wechat_read` with the hit's `chat_id` as `chat` and `focus_msg_id` as `around`. Each compact page or hit has its own chronological `messages` array. Each message includes `time`, `sender` and `text`. The first includes `sender_id`. An omitted `sender_id` repeats the previous ID within that array. A changed display name, a different ID or an `unresolved` sender always carries an explicit ID. An omitted `kind` means plain text.
+3. Use `msg_id` for a precise follow-up. Compact reads and hits can omit it on short plain text when both neighbors establish a unique timestamp. Pass that `time` as `around` to recover the ID. The anchor, search focus, same-second ties, speaker-filtered reads, attachments and truncated previews retain IDs. Regular pages keep both edge IDs. For a window, the engine can check neighbors outside the visible range. Full results carry both IDs on every message.
 4. If `truncated` is true on a message (over 1,024 characters) or its `reply_to` (over 256), retrieve the enclosing message with the call below. Use that message's ID even if the original quoted message has no ID. For attachments, pass `msg_id` and the descriptor's `index` to `wechat_resource`.
 
 ```json
 {"chat":"<chat_id>","around":"<msg_id>","context":0,"compact":false}
 ```
+
+Links retain the display URL, authorized raw URL, description and source name when present. Replies, bounded forwards and attachment descriptors stay with their message. Both views render quoted media as labels such as `[video]` and system recalls as notices. For a staged image preview use the returned `path` and `mime`. Small JPEGs can remain JPEGs (`.jpg`), while resized PNGs use `.png`.
 
 ## Error handling & URL policy
 

@@ -1295,6 +1295,7 @@ class V2Engine:
         context: int = 20,
         speaker: str | None = None,
         raw_urls: bool = False,
+        time_hints: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         allow_raw = profile.require_raw_urls(raw_urls)
         bounded_limit = profile.clamp_limit(limit)
@@ -1361,7 +1362,20 @@ class V2Engine:
             selected = merged[start:end]
             if speaker:
                 selected = self._filter_speaker(selected, speaker)
-            return [self._project_record(r, raw_urls=allow_raw) for r in selected], warnings
+            rows = [self._project_record(r, raw_urls=allow_raw) for r in selected]
+            if time_hints and not speaker:
+                # Check both neighbors before clipping the window. A tie just outside
+                # the requested context would make a visible edge ambiguous.
+                for i, row in enumerate(rows, start):
+                    if (
+                        i != anchor_idx
+                        and 0 < i < len(merged) - 1
+                        and merged[i - 1].create_time
+                        != merged[i].create_time
+                        != merged[i + 1].create_time
+                    ):
+                        row["_time_anchor"] = True
+            return rows, warnings
 
         if speaker:
             scan_limit = max(2500, bounded_limit * 25)

@@ -140,6 +140,7 @@ def dispatch_request(
             context=int(args.get("context", 20)),
             speaker=str(args["speaker"]) if args.get("speaker") is not None else None,
             raw_urls=bool(args.get("raw_urls", False)),
+            time_hints=bool(args.get("time_hints", False)),
         )
     if op == "resource":
         row, warnings = resources.resource(
@@ -171,6 +172,7 @@ def dispatch_request(
             window=int(args.get("window", 3)),
             limit=int(args.get("limit", 30)),
             raw_urls=bool(args.get("raw_urls", False)),
+            time_hints=bool(args.get("time_hints", False)),
         )
     if op == "index":
         idx = (

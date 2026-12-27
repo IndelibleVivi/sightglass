@@ -39,6 +39,8 @@ Stdout emits strict UTF-8 JSONL (zero rows and exit `0` when nothing matches). E
 
 Use `sightglass sessions --compact` for 8 recent chats, `sightglass read <chat_id> --compact` for 20 messages in one JSONL row, or `sightglass search "project" --compact` for 5 hits with one neighbor on each side. Expand a hit with `sightglass read <chat_id> --around <focus_msg_id> --context 3`. For a single full message or quote, use its enclosing message's `msg_id` with `--context 0`.
 
+Within each compact `messages` array, an omitted `sender_id` repeats the previous one. If a short text omits `msg_id`, pass its `time` to `--around` to recover the ID. Search hits keep `focus_msg_id` for direct follow-up.
+
 CLI and SSH default to full JSONL rows. The [MCP bridge](docs/MCP-CONTRACT.md) defaults to compact results for these three tools. Set `compact=false` for the original per-row format and limits. Explicit limits override either default.
 
 ## Dialogue-window hybrid search & privacy

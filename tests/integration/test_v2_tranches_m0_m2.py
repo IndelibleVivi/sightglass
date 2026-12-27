@@ -605,6 +605,29 @@ class SightglassV2TranchesTests(unittest.TestCase):
             self.assertEqual(len(around_rows), 3)
             self.assertEqual(around_rows[1]["msg_id"], reply_msg["msg_id"])
 
+            # One window edge has a hidden same-second neighbor in the other shard.
+            # Only the other edge can use its timestamp as a precise follow-up.
+            focus = by_text["神秘来源消息"]
+            before = by_text["我自己发的消息"]
+            for command in (
+                ["read", cid_a, "--around", focus["msg_id"], "--context", "1"],
+                ["read", cid_a, "--around", focus["time"], "--context", "1"],
+                ["search", focus["text"], "--days", "0", "--mode", "lexical"],
+            ):
+                rc, results, _ = self._run_json(self.client_home, [*command, "--compact"])
+                self.assertEqual(rc, 0)
+                left, middle, right = results[0]["messages"]
+                self.assertNotIn("msg_id", left)
+                self.assertEqual(left["time"], before["time"])
+                self.assertEqual(middle["msg_id"], focus["msg_id"])
+                self.assertEqual(right["msg_id"], msgs[idx_early]["msg_id"])
+                self.assertFalse(any(k.startswith("_") for k in left))
+            rc, restored, _ = self._run_json(
+                self.client_home, ["read", cid_a, "--around", before["time"], "--compact"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(restored[0]["messages"][1]["msg_id"], before["msg_id"])
+
             # --speaker self filter.
             rc, self_rows, _ = self._run_json(
                 self.client_home, ["read", cid_a, "--speaker", "self"]

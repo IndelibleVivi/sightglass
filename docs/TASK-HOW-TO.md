@@ -8,7 +8,7 @@ Use the installed Sightglass v2 CLI to read WeChat through the local Steward. In
 
 ```text
 用本机 <account_home>/.local/bin/sightglass 读微信。按 UID 找账户目录，省略 --home 和 SIGHTGLASS_HOME。只通过 CLI 访问 Steward，避开密钥和微信容器。先跑 sightglass status --diagnostic，确认 broker_online 为 true。若报 socket_connect_blocked，为 Sightglass 命令启用 RequiresNetworkAccess: true。
-先用 sightglass sessions --compact 找会话，或 sightglass search "关键词" --compact 找话题。读近况用 sightglass read "$chat_id" --compact，按时间顺序看 messages。刚聊完可加 --refresh。
+先用 sightglass sessions --compact 找会话，或 sightglass search "关键词" --compact 找话题。读近况用 sightglass read "$chat_id" --compact，按时间顺序看 messages。同一数组里省略的 sender_id 沿用上一条。刚聊完可加 --refresh。
 展开命中用 sightglass read "$chat_id" --around "$focus_msg_id" --compact。正文或引用标了 truncated 时，用承载它的消息 ID 跑 sightglass read "$chat_id" --around "$msg_id" --context 0 取完整内容。变量取自上一步结果。
 语音、PDF、文本先用 sightglass resource 的 --view text。看图或文件时，用 --stage-dir 指向任务有权读写的现有绝对目录。
 ```
@@ -17,7 +17,7 @@ Use the installed Sightglass v2 CLI to read WeChat through the local Steward. In
 
 ```text
 Read WeChat via <account_home>/.local/bin/sightglass. Resolve the account directory by UID and omit --home and SIGHTGLASS_HOME. Run sightglass status --diagnostic and check that broker_online is true. If Gemini Task reports socket_connect_blocked, enable RequiresNetworkAccess: true for Sightglass commands. Keep keys and the WeChat container outside the task.
-Find a chat with sightglass sessions --compact or a topic with sightglass search "keywords" --compact. Run sightglass read "$chat_id" --compact and read the messages array in order. Add --refresh for a conversation that just happened.
+Find a chat with sightglass sessions --compact or a topic with sightglass search "keywords" --compact. Run sightglass read "$chat_id" --compact and read the messages array in order. A missing sender_id repeats the previous one within that array. Add --refresh for a conversation that just happened.
 Expand a hit with sightglass read "$chat_id" --around "$focus_msg_id" --compact. For a truncated message or quote, run sightglass read "$chat_id" --around "$msg_id" --context 0 with the enclosing message ID. Substitute the values from the preceding results.
 Try sightglass resource with --view text first for voice, PDFs and text files. For images or files, set --stage-dir to the absolute path of an existing task-writable directory.
 ```
@@ -45,7 +45,9 @@ CLI 和 SSH 默认返回完整记录。仅 `sessions`、`read`、`search` 支持
 - **Freshness / 时效** — `snapshot.stale` 为真或需要刚收到的消息时，在对应的 `sessions`、`read` 或 `search` 命令上加 `--refresh`，让 Steward 先检查快照。
 - **Search options / 搜索选项** — `--mode lexical` 使用严格子串 AND 检索。`--rerank` 请求对候选结果重排。`--window 0` 只看命中消息。
 - **Links / 链接** — 普通读取会隐藏 URL 凭据、查询参数和片段。仅在明确需要且 profile 允许时使用 `--raw-urls`。
-- **Message IDs / 消息定位** — 精简阅读中，省略 `kind` 表示普通文本。短文本若省略了 `msg_id`，用它的 `time` 执行 `sightglass read "$chat_id" --around "$time" --compact` 找回附近消息的 ID。精确引用用 `msg_id`。正文和引用分别预览前 1,024 和 256 个字符。
+- **Senders / 发言人** — 每个 `messages` 数组从头认人。连续发言时，显示名和 ID 都相同才会省略重复的 `sender_id`。同名换人和 `unresolved` 会明确给出 ID。
+- **Message IDs / 消息定位** — 在精简的阅读和搜索结果里，省略 `kind` 表示普通文本。短文本若省略了 `msg_id`，用它的 `time` 执行 `sightglass read "$chat_id" --around "$time" --compact`，取同一时间那条的 ID。命中本身、同秒消息、附件和截断预览都保留 `msg_id`。
+- **Quotes / 引用** — 正文和引用分别预览前 1,024 和 256 个字符。媒体引用显示为 `[video]`、`[image]` 等，撤回消息显示系统提示。完整回读也使用这些标签。
 
 ### Attachments / 附件
 
@@ -57,7 +59,7 @@ Use the enclosing message’s `msg_id` and the selected attachment’s `index` f
 | Image or first PDF page / 图片或 PDF 首页预览 | `sightglass resource "$msg_id" --index "$index" --view preview --stage-dir "$stage_dir"` |
 | Local copy / 文件副本 | `sightglass resource "$msg_id" --index "$index" --view path --stage-dir "$stage_dir"` |
 
-Set `stage_dir` to an existing, task-writable absolute directory owned by the current user. 将 `stage_dir` 设为当前用户拥有、任务可写的现有临时目录的绝对路径。避开符号链接、Sightglass 数据目录和微信账户目录。打开返回的 `path` 即可读取 `0400` 只读副本。语音由本机 `SpeechAnalyzer` 转写，结果会缓存。
+Set `stage_dir` to an existing, task-writable absolute directory owned by the current user. 将 `stage_dir` 设为当前用户拥有、任务可写的现有临时目录的绝对路径。避开符号链接、Sightglass 数据目录和微信账户目录。打开返回的 `path` 即可读取 `0400` 只读副本。图片预览按实际格式命名，例如 JPEG 用 `.jpg`，缩放生成的 PNG 用 `.png`。语音由本机 `SpeechAnalyzer` 转写，结果会缓存。
 
 ## 3. Optional MCP bridge / MCP 客户端接入
 

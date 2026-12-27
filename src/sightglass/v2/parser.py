@@ -21,6 +21,18 @@ _MAX_LABEL_CHARS = 120
 _MAX_TEXT_CHARS = 240
 _MAX_LINK_CHARS = 300
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{32}(?:[0-9a-fA-F]{32})?$")
+_MEDIA_LABELS = {
+    "img": "[image]",
+    "videomsg": "[video]",
+    "voicemsg": "[voice]",
+    "emoji": "[sticker]",
+    "location": "[location]",
+}
+_NATIVE_ROOT = re.compile(
+    r"<(msg|appmsg|sysmsg|sysmsgtemplate|revokemsg|img|videomsg|voicemsg|emoji|location)\b", re.I
+)
+_NATIVE_PREFIX = re.compile(r"[\s\ufeff]*(?:[^\s:<>]+:\s*)?(?:<\?xml[^>]*>\s*)?", re.I)
+_MEDIA_ATTRIBUTE = re.compile(r"\b(?:\w*aeskey|cdn\w*url)\s*=", re.I)
 _SIMPLE_KINDS = {
     1: "text",
     3: "image",
@@ -89,13 +101,91 @@ def _parse_xml_safe(content: str) -> ET.Element | None:
     upper = content.upper()
     if len(encoded) > _MAX_XML_BYTES or "<!DOCTYPE" in upper or "<!ENTITY" in upper:
         return None
-    starts = [pos for marker in ("<msg", "<appmsg") if (pos := content.find(marker)) >= 0]
-    if not starts:
+    start = _NATIVE_ROOT.search(content)
+    if not start:
         return None
     try:
-        return ET.fromstring(content[min(starts) :])
+        return ET.fromstring(content[start.start() :])
     except ET.ParseError:
         return None
+
+
+def _notice_text(root: ET.Element) -> str:
+    revoke = root if root.tag == "revokemsg" else root.find(".//revokemsg")
+    if revoke is not None or root.get("type") == "revokemsg":
+        node = revoke if revoke is not None else root
+        return node.findtext("replacemsg") or node.findtext("content") or "[撤回消息]"
+    plain = root.findtext(".//plain")
+    if plain and plain.strip():
+        return plain
+    template = root.findtext(".//template")
+    if not template:
+        return "[系统消息]"
+    names = {}
+    for link in root.findall(".//link_list/link"):
+        nicknames = [n.text for n in link.iter("nickname") if n.text]
+        if nicknames:
+            names[link.get("name")] = "、".join(nicknames)[:512]
+    # Bound substitution even when a template repeats the same long member list.
+    return re.sub(r"\$([^$\s]+)\$", lambda m: names.get(m[1], "[成员]"), template, count=64)
+
+
+def _native_text(content: str, *, system: bool = False, child: ET.Element | None = None) -> str:
+    """Read display fields only. A broken native envelope must never fall back to its XML."""
+    if child is None:
+        decoded = html.unescape(content) if "&lt;" in content and "<" not in content else content
+        start = _NATIVE_ROOT.search(decoded)
+        if not start:
+            return content
+        # Ordinary prose can mention a tag such as <img>. Native envelopes may
+        # have a sender prefix or XML declaration, including in old index lines.
+        if not _NATIVE_PREFIX.fullmatch(decoded, 0, start.start()) and not _MEDIA_ATTRIBUTE.search(
+            decoded
+        ):
+            return content
+        content = decoded
+        child = _parse_xml_safe(content)
+    if child is None:
+        if "revokemsg" in content:
+            return "[撤回消息]"
+        for tag, label in _MEDIA_LABELS.items():
+            if f"<{tag}" in content:
+                return label
+        return "[系统消息]" if system else "[引用消息]"
+
+    fallback = "[系统消息]" if system else "[引用消息]"
+    if child.tag in {"sysmsg", "sysmsgtemplate", "revokemsg"}:
+        text = _notice_text(child)
+    else:
+        if child.tag == "msg":
+            for element in child:
+                if element.tag in _MEDIA_LABELS or element.tag == "appmsg":
+                    child = element
+                    break
+        if child.tag != "appmsg":
+            return _MEDIA_LABELS.get(child.tag, fallback)
+        text = child.findtext("title") or fallback
+    return fallback if _NATIVE_ROOT.search(text) else text.strip() or fallback
+
+
+def clean_index_text(rendered: str) -> str:
+    """Older dialogue windows can contain raw notices and 120-character quote fragments."""
+    if "<" not in rendered and "&lt;" not in rendered:
+        return rendered
+    lines = []
+    for line in rendered.split("\n"):
+        prefix, separator, body = line.partition(": ")
+        if not separator:
+            prefix, body = "", line
+        message, arrow, quote = body.partition("↪ ")
+        if arrow and not _NATIVE_ROOT.search(message):
+            display = message + arrow + _native_text(quote)
+        else:
+            display = _native_text(body, system=True)
+        if display != body:
+            line = prefix + separator + redact_text_urls(display)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _recordinfo_element(root: ET.Element) -> ET.Element | None:
@@ -150,7 +240,7 @@ def _forwarded_items(
         sender = _bounded(dataitem.findtext("sourcename"), _MAX_LABEL_CHARS)
         sent_at = _bounded(dataitem.findtext("sourcetime"), _MAX_LABEL_CHARS)
         item_title = _bounded(dataitem.findtext("datatitle"), _MAX_TEXT_CHARS)
-        item_desc = _bounded(dataitem.findtext("datadesc"), _MAX_TEXT_CHARS)
+        item_desc = _bounded(_native_text(dataitem.findtext("datadesc") or ""), _MAX_TEXT_CHARS)
         datafmt = _bounded(dataitem.findtext("datafmt"), 32)
         item_url = (
             dataitem.findtext("dataurl") or dataitem.findtext("weburl") or ""
@@ -339,7 +429,10 @@ def parse_v2_message(
                 if re.fullmatch(r"[1-9][0-9]{0,18}", svrid) and int(svrid) < (1 << 63)
                 else None
             )
-            quoted_text = root.findtext(".//refermsg/content") or ""
+            quote = root.find(".//refermsg/content")
+            quoted_text = ""
+            if quote is not None:
+                quoted_text = _native_text(quote.text or "", child=quote[0] if len(quote) else None)
             if not raw_urls:
                 quoted_text = redact_text_urls(quoted_text)
             text = title or ""
@@ -414,7 +507,8 @@ def parse_v2_message(
     if simple is None:
         return ParsedV2Message(kind="unknown", text="[暂不支持的消息类型]")
     if simple in {"system", "recalled"}:
-        return ParsedV2Message(kind=simple, text=content if raw_urls else redact_text_urls(content))
+        text = _native_text(content, system=True)
+        return ParsedV2Message(kind=simple, text=text if raw_urls else redact_text_urls(text))
     return ParsedV2Message(kind=simple, text="")
 
 

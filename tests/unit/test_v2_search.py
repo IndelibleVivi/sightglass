@@ -114,8 +114,9 @@ class _FakeEngine:
         around: str | None = None,
         context: int = 3,
         raw_urls: bool = False,
+        time_hints: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        del raw_urls
+        del raw_urls, time_hints
         items = self._records.get(chat, [])
         if not items or not around:
             return [], []
@@ -252,6 +253,49 @@ class HybridSearchBehaviorTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_old_window_native_payloads_stay_out_of_both_model_inputs(self) -> None:
+        embedded: list[str] = []
+        ranked: list[str] = []
+
+        def encode(texts: Sequence[str]) -> list[list[float]]:
+            embedded.extend(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+        def rerank(_query: str, docs: Sequence[str]) -> list[float]:
+            ranked.extend(docs)
+            return [1.0] * len(docs)
+
+        idx = V2SearchIndex(self.home, config={}, embed_fn=encode, rerank_fn=rerank)
+        idx.sync_windows(self.engine, embed=False)  # type: ignore[arg-type]
+        legacy = (
+            '[00:01] Example: 架构 ↪ <msg><videomsg aeskey="fixture" cdnvideourl="truncat\n'
+            '[00:02] System: <?xml version="1.0"?><sysmsg type="revokemsg"><revokemsg>'
+            "<session>fixture</session><content>示例撤回了一条消息</content></revokemsg></sysmsg>\n"
+            "[00:03] Example: 普通文本 <code>example</code> 和 <img> 标签"
+        )
+        conn = idx._connect()
+        try:
+            conn.execute("UPDATE windows SET rendered_text = ?", (legacy,))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(idx.embed_missing(), 3)
+        idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "架构",
+            CallerProfile.owner_default(),
+            days=0,
+            mode="lexical",
+            rerank=True,
+        )
+        for documents in (embedded, ranked):
+            self.assertTrue(documents)
+            for doc in documents:
+                self.assertIn("架构 ↪ [video]", doc)
+                self.assertIn("示例撤回了一条消息", doc)
+                self.assertIn("普通文本 <code>example</code> 和 <img> 标签", doc)
+                self.assertNotRegex(doc, r"fixture|aeskey|cdnvideo|<msg|<sysmsg|<\?xml")
 
     def test_scope_all_relaxed_or_strict_and_missing_dense_degrades(self) -> None:
         idx = V2SearchIndex(self.home, config={"timezone": "Asia/Shanghai"})

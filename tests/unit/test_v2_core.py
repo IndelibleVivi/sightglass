@@ -15,6 +15,7 @@ from unittest import mock
 
 import zstandard
 
+from sightglass.resources.processors import sniff_mime
 from sightglass.v2.cli import run_cli
 from sightglass.v2.config import CallerProfile, KeyStore, V2Home
 from sightglass.v2.errors import V2Error
@@ -27,8 +28,10 @@ from sightglass.v2.ids import (
     unnamed_group_label,
 )
 from sightglass.v2.parser import parse_v2_message
+from sightglass.v2.resources import V2ResourceManager
 from sightglass.v2.steward import StewardService
 from sightglass.v2.url_redaction import redact_text_urls, redact_url
+from tests.v2_fixtures import _png_bytes
 
 
 class UrlRedactionTests(unittest.TestCase):
@@ -113,6 +116,100 @@ class CallerProfileTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_native_reference_contents_keep_only_display_text(self) -> None:
+        for payload, expected in [
+            (
+                '&lt;msg&gt;&lt;videomsg aeskey="fixture" cdnvideourl="fixture"/&gt;&lt;/msg&gt;',
+                "[video]",
+            ),
+            ('<![CDATA[<?xml version="1.0"?><msg><img aeskey="fixture"/></msg>]]>', "[image]"),
+            ('<msg><voicemsg voiceurl="fixture"/></msg>', "[voice]"),
+            ('<![CDATA[<msg><emoji cdnurl="fixture"/></msg>]]>', "[sticker]"),
+            (
+                "<![CDATA[<msg><appmsg><title>文件</title><url>fixture</url></appmsg></msg>]]>",
+                "文件",
+            ),
+            ('<![CDATA[<msg><videomsg aeskey="fixture" ]]>', "[video]"),
+            ('<![CDATA[fixture:\n<msg><img aeskey="fixture"/></msg>]]>', "[image]"),
+            (
+                '&amp;lt;msg&amp;gt;&amp;lt;img aeskey="fixture"/&amp;gt;&amp;lt;/msg&amp;gt;',
+                "[image]",
+            ),
+            ('<![CDATA[<msg><other opaque="fixture"/></msg>]]>', "[引用消息]"),
+            ("<![CDATA[<code>普通引用</code>]]>", "<code>普通引用</code>"),
+            ("<![CDATA[HTML 示例里有 <img> 标签]]>", "HTML 示例里有 <img> 标签"),
+        ]:
+            for raw in (False, True):
+                with self.subTest(payload=payload, raw=raw):
+                    parsed = parse_v2_message(
+                        chat_username="fixture",
+                        is_group=False,
+                        sender_id="example",
+                        local_type=49,
+                        raw_content=(
+                            "<msg><appmsg><type>57</type><title>回复</title>"
+                            "<refermsg><svrid>38</svrid><displayname>示例</displayname>"
+                            f"<content>{payload}</content></refermsg></appmsg></msg>"
+                        ),
+                        content_type=0,
+                        raw_urls=raw,
+                    )
+                    self.assertEqual(parsed.text, "回复")
+                    self.assertEqual(
+                        parsed.reply_to,
+                        {
+                            "msg_id": encode_msg_id("fixture", "s", (38,)),
+                            "sender": "示例",
+                            "text": expected,
+                        },
+                    )
+
+    def test_system_xml_exposes_the_notice_only(self) -> None:
+        for payload, expected in [
+            (
+                '<?xml version="1.0"?><sysmsg type="revokemsg"><revokemsg>'
+                "<session>fixture</session><content>示例撤回了一条消息</content>"
+                "</revokemsg></sysmsg>",
+                "示例撤回了一条消息",
+            ),
+            (
+                '<sysmsg type="revokemsg"><revokemsg><replacemsg><![CDATA[你撤回了一条消息]]>'
+                "</replacemsg></revokemsg></sysmsg>",
+                "你撤回了一条消息",
+            ),
+            (
+                '<sysmsg type="revokemsg"><revokemsg><msgid>99</msgid></revokemsg></sysmsg>',
+                "[撤回消息]",
+            ),
+            (
+                "fixture:\n<sysmsg><sysmsgtemplate><content_template>"
+                '<template>$who$加入了群聊</template><link_list><link name="who">'
+                "<memberlist><member><nickname>示例</nickname></member></memberlist></link>"
+                "</link_list></content_template></sysmsgtemplate></sysmsg>",
+                "示例加入了群聊",
+            ),
+            (
+                "<sysmsg><plain>查看 https://example.org/p?x=1</plain></sysmsg>",
+                "查看 https://example.org/p",
+            ),
+            ('<sysmsg type="other"><opaque>fixture</opaque></sysmsg>', "[系统消息]"),
+            ('<sysmsg type="revokemsg"><revokemsg><content>fixture', "[撤回消息]"),
+            ("正常的系统消息", "正常的系统消息"),
+        ]:
+            for local_type in (10000, 10002):
+                with self.subTest(payload=payload, local_type=local_type):
+                    parsed = parse_v2_message(
+                        chat_username="fixture@chatroom",
+                        is_group=True,
+                        sender_id="system",
+                        local_type=local_type,
+                        raw_content=payload,
+                        content_type=0,
+                        raw_urls=False,
+                    )
+                    self.assertEqual(parsed.text, expected)
+                    self.assertEqual(parsed.kind, "system" if local_type == 10000 else "recalled")
+
     def test_zstd_text_and_group_prefix_strip(self) -> None:
         payload = zstandard.ZstdCompressor().compress(
             b"wxid_bob:\nsee https://u:p@example.com:81/path?x=1#y"
@@ -251,6 +348,57 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(oversized.forwarded_items, [])
         assert oversized.forwarded_meta is not None
         self.assertEqual(oversized.forwarded_meta["parse_state"], "unreadable")
+
+
+class ImageStageTests(unittest.TestCase):
+    def test_preview_and_cached_original_use_the_delivered_image_type(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            engine = mock.Mock(source_root=None)
+            manager = V2ResourceManager(home, engine)
+            for i, (data, suffix) in enumerate(
+                [
+                    (b"\xff\xd8\xffsynthetic", ".jpg"),
+                    (_png_bytes(), ".png"),
+                    (b"GIF89asynthetic", ".gif"),
+                    (b"RIFF0000WEBPsynthetic", ".webp"),
+                ],
+                1,
+            ):
+                rec = mock.Mock(
+                    msg_id=encode_msg_id("fixture", "s", (i,)),
+                    chat_username="fixture",
+                    is_group=False,
+                    sender_id="example",
+                    local_type=3,
+                    content_type=0,
+                    raw_content="<msg><img/></msg>",
+                )
+                engine.locate_message_raw.return_value = (rec, [])
+                # Simulate older CAS bindings with a generic .img filename.
+                name = "示" * 96 + ".img" if suffix == ".webp" else "fixture.img"
+                with (
+                    mock.patch.object(
+                        manager, "_resolve_image_bytes", return_value=(data, name)
+                    ) as decode,
+                    mock.patch("sightglass.v2.resources.shutil.which", return_value=None),
+                ):
+                    for n, view in enumerate(("preview", "path", "preview")):
+                        with self.subTest(view=view, suffix=suffix, cached=n > 0):
+                            result, _ = manager.resource(
+                                rec.msg_id,
+                                CallerProfile.owner_default(),
+                                view=view,
+                                stage_dir=root,
+                            )
+                            path = Path(result["path"])
+                            self.assertEqual(path.suffix, suffix)
+                            self.assertEqual(result["mime"], sniff_mime(path.read_bytes()))
+                            self.assertEqual(path.read_bytes(), data)
+                            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+                            self.assertEqual(result["cached"], n > 0)
+                    decode.assert_called_once()
 
 
 class KeylessBrokerTests(unittest.TestCase):

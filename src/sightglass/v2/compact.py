@@ -22,6 +22,11 @@ def query_args(op: str, *, compact: bool, **args: Any) -> dict[str, Any]:
     for key, value in defaults.get(op, {}).items():
         if args.get(key) is None:
             args[key] = value
+    if compact and (
+        (op == "search" and args["window"] > 0)
+        or (op == "read" and args.get("around") and args["context"] > 0 and not args.get("speaker"))
+    ):
+        args["time_hints"] = True
     return args
 
 
@@ -56,18 +61,31 @@ def _message(row: dict[str, Any], *, use_time: bool) -> dict[str, Any]:
     return message
 
 
-def _read_messages(rows: list[dict[str, Any]], args: dict[str, Any]) -> list[dict[str, Any]]:
-    # A speaker filter can hide ties. An around window can be asymmetric,
-    # so keep exact IDs there too, including on the requested message.
-    keep_ids = args.get("speaker") or args.get("around")
+def _messages(
+    rows: list[dict[str, Any]], *, anchor: str | None, speaker: str | None = None
+) -> list[dict[str, Any]]:
+    # Only the engine knows the nearest message for an arbitrary timestamp.
+    # Older brokers omit hints, so only use visible neighbors with a known focus.
+    known_focus = not anchor or any(row["msg_id"] == anchor for row in rows)
     messages = []
     for i, row in enumerate(rows):
-        use_time = (
-            not keep_ids
+        unique = (
+            known_focus
             and 0 < i < len(rows) - 1
             and rows[i - 1]["time"] != row["time"] != rows[i + 1]["time"]
         )
-        messages.append(_message(row, use_time=use_time))
+        use_time = (
+            not speaker and row["msg_id"] != anchor and (unique or row.get("_time_anchor") is True)
+        )
+        message = _message(row, use_time=use_time)
+        if (
+            i > 0
+            and row["sender_id"] not in ("unresolved", "", None)
+            and row["sender_id"] == rows[i - 1]["sender_id"]
+            and row["sender"] == rows[i - 1]["sender"]
+        ):
+            del message["sender_id"]
+        messages.append(message)
     return messages
 
 
@@ -80,11 +98,12 @@ def compact_rows(
     if op == "sessions":
         return [{k: v for k, v in row.items() if k != "raw_id"} for row in rows]
     if op == "read":
+        args = args or {}
         return [
             {
                 "chat_id": rows[0]["chat_id"],
                 "chat": rows[0]["chat"],
-                "messages": _read_messages(rows, args or {}),
+                "messages": _messages(rows, anchor=args.get("around"), speaker=args.get("speaker")),
             }
         ]
     if op == "search":
@@ -96,8 +115,7 @@ def compact_rows(
             }
             if not hits or row["coverage"] != rows[0]["coverage"]:
                 hit["coverage"] = row["coverage"]
-            # Keep the focus identifiable even in an asymmetric or one-message window.
-            hit["messages"] = [_message(item, use_time=False) for item in row["messages"]]
+            hit["messages"] = _messages(row["messages"], anchor=row["focus_msg_id"])
             hits.append(hit)
         return hits
     return rows

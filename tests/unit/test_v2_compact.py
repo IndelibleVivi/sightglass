@@ -112,8 +112,57 @@ class CompactTests(unittest.TestCase):
                 assert isinstance(result, CallToolResult) and result.structuredContent
                 page = result.structuredContent["items"][0]
                 self.assertEqual(page["messages"][2]["msg_id"], anchor)
+                self.assertNotIn("msg_id", page["messages"][1])
 
         anyio.run(run)
+
+    def test_sender_inheritance_resets_per_window_and_requires_verified_identity(self) -> None:
+        rows = [
+            message(1),
+            message(2),
+            message(3),
+            message(4, sender_id="fixture_b"),
+            message(5, sender_id="fixture_b", sender="新昵称"),
+            message(6, sender_id="unresolved"),
+            message(7, sender_id="unresolved"),
+        ]
+        hit = {
+            "chat_id": CHAT,
+            "chat": rows[0]["chat"],
+            "kind": "group",
+            "focus_msg_id": rows[1]["msg_id"],
+            "retrieval_mode": "lexical_only",
+            "messages": rows,
+            "coverage": {},
+        }
+        (page,) = compact_rows("read", rows)
+        for result in (page, *compact_rows("search", [hit, hit])):
+            for index, item in enumerate(result["messages"]):
+                self.assertEqual(item["sender"], rows[index]["sender"])
+                if index in (1, 2):
+                    self.assertNotIn("sender_id", item)
+                else:
+                    self.assertEqual(item["sender_id"], rows[index]["sender_id"])
+                self.assertEqual(item["msg_id"], rows[index]["msg_id"])
+
+    def test_search_without_edge_evidence_keeps_both_edges_and_actual_focus(self) -> None:
+        rows = [message(i, time=f"2025-01-02T00:00:0{i}+08:00") for i in range(1, 6)]
+        hit = {
+            "chat_id": CHAT,
+            "chat": rows[0]["chat"],
+            "kind": "group",
+            "focus_msg_id": rows[1]["msg_id"],
+            "retrieval_mode": "lexical_only",
+            "messages": rows,
+            "coverage": {},
+        }
+        (result,) = compact_rows("search", [hit])
+        self.assertEqual(
+            [m.get("msg_id") for m in result["messages"]],
+            [rows[0]["msg_id"], rows[1]["msg_id"], None, None, rows[4]["msg_id"]],
+        )
+        (timestamp,) = compact_rows("read", rows, {"around": rows[2]["time"]})
+        self.assertEqual(timestamp["messages"][2]["msg_id"], rows[2]["msg_id"])
 
     def test_search_anchors_survive_empty_hydration_and_repeated_coverage(self) -> None:
         hit = {

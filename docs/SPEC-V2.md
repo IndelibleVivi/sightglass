@@ -96,8 +96,14 @@ stdout 严格只输出 UTF-8 JSONL（每行一条完整 JSON 对象）；查询�
 CLI 与 SSH 的 `sessions`、`read`、`search` 可传 `--compact`。[MCP 对应工具](MCP-CONTRACT.md) 默认启用精简阅读，传 `compact=false` 可取回上表的完整结构和默认数量。显式传入的 `limit`、`context`、`window` 优先，`context=0` 和 `window=0` 可单独取锚点。客户端在查询前选择数量，收到结果后再精简已授权的字段。两种模式沿用相同的 profile、URL 策略和告警。
 
 - `sessions` 默认取 8 个会话，省略 `raw_id`，保留 `chat_id`。
-- `read` 默认取最近 20 条，指定 `around` 时取锚点及前后各 3 条。有结果时以一行 JSONL 返回 `chat_id`、`chat` 和按时间正序排列的 `messages`。普通文本省略 `kind`。在未指定 `around` 或 `speaker` 的连续读取中，若一条短文本与前后两条消息的时间戳均不同，可用 `time` 回看附近对话。其余消息保留 `msg_id`，包括同秒消息、首尾、附件和长消息。正文和引用分别预览前 1024、256 个字符，超出时在对应对象标 `truncated: true`。用完整模式对承载该内容的消息 ID 做 `around` 查询即可取回完整记录。
-- `search` 默认取前 5 个窗口及命中前后各 1 条消息，保留 `chat_id`、`focus_msg_id`、检索模式和每条消息的 ID。与首条相同的 `coverage` 只输出一次。零命中时 CLI 仍输出零行。
+- `read` 默认取最近 20 条，指定 `around` 时取锚点及前后各 3 条。有结果时以一行 JSONL 返回 `chat_id`、`chat` 和按时间正序排列的 `messages`。
+- `search` 默认取前 5 个窗口及命中前后各 1 条消息，保留 `chat_id`、`focus_msg_id`、检索模式和命中本身的 `msg_id`。与首条相同的 `coverage` 只输出一次。零命中时 CLI 仍输出零行。
+
+每个 `messages` 数组独立解读。普通文本省略 `kind`。每条保留 `sender`，连续两条的显示名和已确认的 `sender_id` 都相同时，后一条可省略重复的 ID。`unresolved` 逐条标明。正文和引用分别预览前 1024、256 个字符，超出时在对应对象标 `truncated: true`。用完整模式对承载消息的 ID 做 `around` 查询即可取回完整记录。
+
+只有与前后两条消息均不同秒的普通短文本可省略 `msg_id`。普通分页保留首尾 ID。`around` 和搜索窗口可借助引擎已读到的窗口外邻居确认边缘时间唯一。指定 `speaker` 时逐条保留 ID。锚点、同秒消息、附件和长消息始终保留 ID。将省略 ID 的消息的 `time` 传给 `around` 可找回对应的 `msg_id`。
+
+完整与精简结果均将引用中的原生媒体 XML 转为 `[video]`、`[image]` 等标签，将撤回和群通知转为可读提示。暂存图片预览的扩展名按实际输出的 MIME 选择，例如 JPEG 原图用 `.jpg`，缩放得到的 PNG 用 `.png`。
 
 ---
 

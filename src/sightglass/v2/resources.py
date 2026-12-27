@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from sightglass.contracts.errors import SightglassError
 from sightglass.resources.processors import (
     MAX_SOURCE_BYTES,
+    WXGF_MIME,
     decode_text_with_encoding,
     sniff_mime,
 )
@@ -49,7 +50,13 @@ _SAFE_STAGE_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
 
 def _safe_stage_name(name: str) -> str:
     cleaned = _SAFE_STAGE_RE.sub("_", name.replace("/", "_").replace("\\", "_")).strip("._")
-    return cleaned[:100] or "resource.bin"
+    # Leave room for the digest prefix and atomic writer's temporary suffix.
+    suffix = Path(cleaned).suffix
+    if len(suffix) > 16:
+        suffix = ""
+    stem = cleaned.removesuffix(suffix)[: 100 - len(suffix)]
+    stem = stem.encode("utf-8")[: 220 - len(suffix.encode("utf-8"))].decode("utf-8", "ignore")
+    return stem + suffix or "resource.bin"
 
 
 def _ext_for_mime(mime: str, fallback: str | None = None) -> str:
@@ -61,11 +68,12 @@ def _ext_for_mime(mime: str, fallback: str | None = None) -> str:
         "image/heic": "heic",
         "image/tiff": "tiff",
         "image/bmp": "bmp",
+        WXGF_MIME: "wxgf",
         "application/pdf": "pdf",
         "text/plain": "txt",
         "audio/silk": "silk",
     }
-    return fallback or mapping.get(mime, "bin")
+    return mapping.get(mime, fallback or "bin")
 
 
 def _read_regular_nofollow(path: Path, max_bytes: int = MAX_SOURCE_BYTES) -> bytes:
@@ -624,6 +632,8 @@ class V2ResourceManager:
         filename = str(mat["filename"])
 
         if view == "path":
+            if spec.kind == "image" and filename.endswith(".img"):
+                filename = f"{Path(filename).stem}.{_ext_for_mime(mime, 'img')}"
             delivered = (
                 self._stage_file(cas_path, validated_stage, filename, sha)
                 if validated_stage is not None
@@ -710,7 +720,7 @@ class V2ResourceManager:
         # view == "preview"
         if mime.startswith("image/"):
             p_path, p_sha, p_mime = self._build_image_preview(cas_path, sha, mime)
-            p_name = f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'png')}"
+            p_name = f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'img')}"
             delivered = (
                 self._stage_file(p_path, validated_stage, p_name, p_sha)
                 if validated_stage is not None
