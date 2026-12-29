@@ -151,6 +151,7 @@ def dispatch_request(
             index=int(args.get("index", 0)),
             view=str(args.get("view", "meta")),
             stage_dir=str(args["stage_dir"]) if args.get("stage_dir") is not None else None,
+            inline=bool(args.get("inline", False)),
         )
         return [row], warnings
     if op == "search":

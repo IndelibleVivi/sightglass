@@ -562,6 +562,61 @@ class HybridSearchBehaviorTests(unittest.TestCase):
         self.assertEqual(receipt["embedded_windows"], 1)
         self.assertTrue(all("破防" not in t and "拉面" not in t for t in seen_texts))
 
+    def test_embed_profile_skips_chats_that_profile_cannot_read(self) -> None:
+        seen_texts: list[str] = []
+
+        def fake_embed(texts: Sequence[str]) -> list[list[float]]:
+            seen_texts.extend(texts)
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        config: dict[str, Any] = {
+            "profiles": {
+                "reader": {"mode": "all_except_denylist", "deny_chats": [self.group.chat_id]}
+            },
+            "semantic": {"embed": {"tier": "tier1", "model": "fake", "profile": "reader"}},
+        }
+        idx = V2SearchIndex(self.home, config=config, embed_fn=fake_embed)
+        receipt = idx.sync_windows(self.engine, embed=True)  # type: ignore[arg-type]
+        self.assertEqual(receipt["total_windows"], 3)
+        self.assertEqual(receipt["embedded_windows"], 1)
+        self.assertEqual(receipt["dense_windows"], 1)
+        self.assertTrue(any("架构迁移" in t for t in seen_texts))
+        self.assertTrue(all("破防" not in t and "拉面" not in t for t in seen_texts))
+
+        # Excluded chats stay searchable by keyword for callers that may read them.
+        rows, _ = idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "拉面",
+            CallerProfile.owner_default(),
+            days=0,
+            mode="lexical",
+            auto_sync=False,
+        )
+        self.assertEqual([row["chat_id"] for row in rows], [self.group.chat_id])
+
+        # Removing the profile on reload lets the next backfill embed the skipped windows.
+        idx.update_config({"semantic": {"embed": {"tier": "tier1", "model": "fake"}}})
+        self.assertEqual(idx.embed_missing(), 2)
+
+    def test_unknown_embed_profile_stops_embedding(self) -> None:
+        calls: list[Sequence[str]] = []
+
+        def fake_embed(texts: Sequence[str]) -> list[list[float]]:
+            calls.append(texts)
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        for profile in ("missing", "", 3):
+            with self.subTest(profile=profile):
+                idx = V2SearchIndex(
+                    self.home,
+                    config={"semantic": {"embed": {"tier": "tier1", "profile": profile}}},
+                    embed_fn=fake_embed,
+                )
+                with self.assertRaises(V2Error) as ctx:
+                    idx.sync_windows(self.engine, embed=True)  # type: ignore[arg-type]
+                self.assertEqual(ctx.exception.code, "config_invalid")
+        self.assertEqual(calls, [])
+
     def test_incremental_sync_skips_unchanged_tail_and_replaces_superseded_window(self) -> None:
         idx = V2SearchIndex(self.home, config={"timezone": "Asia/Shanghai"})
         first = idx.sync_windows(self.engine)  # type: ignore[arg-type]

@@ -11,7 +11,7 @@
 - `query.sock` is bound `0600` and checks peer UID (`getpeereid` on macOS / `SO_PEERCRED` on Linux). Callers in Mode A receive only projected JSONL records.
 - Steward rejects regular files, symlinks and active listeners at its bind path. Shutdown checks the bound socket's device and inode before cleanup.
 - `--stage-dir DIR` requires an absolute, user-owned real directory (no symlinks) strictly outside `$SIGHTGLASS_HOME` and the WeChat account directory; staged copies are written `0400`.
-- `sightglass-ssh-readonly` executes no shell, strips optional leading `sightglass`, enforces a pinned caller profile (rejecting `owner` unless `--allow-owner`), blocks `steward`, `index`, `--home`, `--profile`, and `--stage-dir`, and limits `resource --view` to `meta` or `text`.
+- `sightglass-ssh-readonly` executes no shell, strips optional leading `sightglass`, enforces a pinned caller profile (rejecting `owner` unless `--allow-owner`), blocks `steward`, `index`, `--home`, `--profile`, and `--stage-dir`, and limits `resource --view` to `meta`, `text` or `preview`. It parses options by exact spelling, so abbreviations such as `--stage` cannot reach a blocked flag. Remote previews are always forced to `--inline`, which returns base64 bytes (up to 12 MiB) and never a Mac path.
 - `sightglass-mcp` pins `home` and `profile` on the server closure and never accepts reader identity from tool arguments.
 
 ## URL redaction, ACLs & semantic privacy

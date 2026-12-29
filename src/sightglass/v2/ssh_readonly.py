@@ -17,7 +17,18 @@ _ALLOWED_COMMANDS = frozenset(
 )
 _BLOCKED_FLAGS = frozenset({"--home", "--profile", "--stage-dir", "-h", "--help", "--version"})
 _BLOCKED_PREFIXES = ("--home=", "--profile=", "--stage-dir=")
-_ALLOWED_REMOTE_VIEWS = frozenset({"meta", "text"})
+# Remote peers cannot open Mac paths, so previews always return inline bytes.
+_ALLOWED_REMOTE_VIEWS = frozenset({"meta", "text", "preview"})
+
+
+def _checked_view(value: str) -> str:
+    if value not in _ALLOWED_REMOTE_VIEWS:
+        raise V2Error(
+            "access_denied",
+            "remote SSH resource view only permits meta, text or preview",
+            exit_code=2,
+        )
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -47,6 +58,7 @@ def _validate_tokens(tokens: list[str]) -> list[str]:
             f"command '{cmd}' is not permitted over SSH ForceCommand",
             exit_code=2,
         )
+    view = "meta"
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -62,24 +74,14 @@ def _validate_tokens(tokens: list[str]) -> list[str]:
             if tok == "--view":
                 if idx + 1 >= len(tokens):
                     raise V2Error("invalid_argument", "--view requires a value", exit_code=2)
-                view = tokens[idx + 1]
-                if view not in _ALLOWED_REMOTE_VIEWS:
-                    raise V2Error(
-                        "access_denied",
-                        "remote SSH resource view only permits meta or text",
-                        exit_code=2,
-                    )
+                view = _checked_view(tokens[idx + 1])
                 idx += 2
                 continue
             if tok.startswith("--view="):
-                view = tok.split("=", 1)[1]
-                if view not in _ALLOWED_REMOTE_VIEWS:
-                    raise V2Error(
-                        "access_denied",
-                        "remote SSH resource view only permits meta or text",
-                        exit_code=2,
-                    )
+                view = _checked_view(tok.split("=", 1)[1])
         idx += 1
+    if cmd == "resource" and view == "preview":
+        return [cmd, "--inline", *tokens[1:]]
     return tokens
 
 
@@ -128,7 +130,8 @@ def run_ssh_readonly(
         if args.home:
             cli_args.extend(("--home", args.home))
         cli_args.extend(("--profile", args.profile, *checked))
-        return run_cli(cli_args, stdout=out, stderr=err)
+        # Exact option spellings keep abbreviations such as `--stage` out of the CLI.
+        return run_cli(cli_args, stdout=out, stderr=err, allow_abbrev=False)
     except V2Error as exc:
         emit_stderr_error(exc, err)
         return exc.exit_code

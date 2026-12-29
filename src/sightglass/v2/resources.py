@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -44,6 +45,8 @@ _DEFAULT_VOICE_HELPER = (
     / "sightglass-transcribe"
 )
 _PREVIEW_MAX_EDGE = 1280
+# Inline previews travel as one JSONL row, so cap the decoded bytes per response.
+_INLINE_PREVIEW_MAX_BYTES = 12 * 1024 * 1024
 _TEXT_PREVIEW_CHARS = 2000
 _SAFE_STAGE_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
 
@@ -582,6 +585,30 @@ class V2ResourceManager:
                     return p_obj, p_sha, "image/png"
         raise V2Error("resource_unavailable", "no PDF preview renderer available")
 
+    def _deliver_preview(
+        self,
+        payload: dict[str, Any],
+        src_path: Path,
+        *,
+        filename: str,
+        sha256: str,
+        stage_dir: Path | None,
+        inline: bool,
+    ) -> dict[str, Any]:
+        if inline:
+            data = _read_regular_nofollow(src_path, max_bytes=_INLINE_PREVIEW_MAX_BYTES)
+            return {
+                **payload,
+                "byte_size": len(data),
+                "data_base64": base64.b64encode(data).decode("ascii"),
+            }
+        delivered = (
+            self._stage_file(src_path, stage_dir, filename, sha256)
+            if stage_dir is not None
+            else src_path
+        )
+        return {**payload, "path": str(delivered)}
+
     def resource(
         self,
         msg_id: str,
@@ -590,11 +617,16 @@ class V2ResourceManager:
         index: int = 0,
         view: str = "meta",
         stage_dir: str | None = None,
+        inline: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if view not in {"meta", "path", "text", "preview"}:
             raise V2Error("invalid_argument", f"invalid resource view: {view}")
         if index < 0:
             raise V2Error("invalid_argument", "resource index must be >= 0")
+        if inline and view != "preview":
+            raise V2Error("invalid_argument", "--inline requires --view preview")
+        if inline and stage_dir:
+            raise V2Error("invalid_argument", "--inline cannot be combined with --stage-dir")
         validated_stage = self._validate_stage_dir(stage_dir) if stage_dir else None
         rec, warnings = self.engine.locate_message_raw(msg_id, profile)
         parsed = parse_v2_message(
@@ -720,40 +752,40 @@ class V2ResourceManager:
         # view == "preview"
         if mime.startswith("image/"):
             p_path, p_sha, p_mime = self._build_image_preview(cas_path, sha, mime)
-            p_name = f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'img')}"
-            delivered = (
-                self._stage_file(p_path, validated_stage, p_name, p_sha)
-                if validated_stage is not None
-                else p_path
-            )
-            return {
-                "msg_id": rec.msg_id,
-                "index": spec.index,
-                "kind": spec.kind,
-                "view": "preview",
-                "sha256": p_sha,
-                "mime": p_mime,
-                "cached": mat["cached"],
-                "path": str(delivered),
-            }, warnings
+            return self._deliver_preview(
+                {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": spec.kind,
+                    "view": "preview",
+                    "sha256": p_sha,
+                    "mime": p_mime,
+                    "cached": mat["cached"],
+                },
+                p_path,
+                filename=f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'img')}",
+                sha256=p_sha,
+                stage_dir=validated_stage,
+                inline=inline,
+            ), warnings
         if mime == "application/pdf":
             p_path, p_sha, p_mime = self._build_pdf_preview(cas_path, sha)
-            p_name = f"preview_{Path(filename).stem}.png"
-            delivered = (
-                self._stage_file(p_path, validated_stage, p_name, p_sha)
-                if validated_stage is not None
-                else p_path
-            )
-            return {
-                "msg_id": rec.msg_id,
-                "index": spec.index,
-                "kind": spec.kind,
-                "view": "preview",
-                "sha256": p_sha,
-                "mime": p_mime,
-                "cached": mat["cached"],
-                "path": str(delivered),
-            }, warnings
+            return self._deliver_preview(
+                {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": spec.kind,
+                    "view": "preview",
+                    "sha256": p_sha,
+                    "mime": p_mime,
+                    "cached": mat["cached"],
+                },
+                p_path,
+                filename=f"preview_{Path(filename).stem}.png",
+                sha256=p_sha,
+                stage_dir=validated_stage,
+                inline=inline,
+            ), warnings
         if mime.startswith("text/") or spec.kind == "voice":
             if spec.kind == "voice":
                 transcript = self._transcribe_voice(cas_path.read_bytes(), sha)

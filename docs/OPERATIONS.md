@@ -32,19 +32,20 @@ Invoke Python directly (`ProgramArguments`: `["$RUNTIME_DIR/.venv/bin/python", "
 
 ## SSH `ForceCommand`
 
-Add a dedicated peer key in `~/.ssh/authorized_keys`:
+Add a dedicated peer key in `~/.ssh/authorized_keys`. `restrict` (OpenSSH 7.2+) turns off forwarding, PTY allocation and `~/.ssh/rc`. `from=` pins the peer address:
 
 ```text
-command="/path/to/sightglass-ssh-readonly --profile peer",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 ...
+restrict,from="100.64.0.10",command="/path/to/sightglass-ssh-readonly --profile peer" ssh-ed25519 ...
 ```
 
-Define the `peer` profile under `config.json` `profiles` (non-owner profiles default to `allowlist`, `allow_raw_urls: false`, `max_limit: 200`).
+Define the `peer` profile under `config.json` `profiles` (non-owner profiles default to `allowlist`, `allow_raw_urls: false`, `max_limit: 200`). A profile with `"mode": "all_except_denylist"` and `deny_chats` hides only the listed chats. The Steward reloads profiles when `config.json` changes. Clients send the remote command as one POSIX-quoted string, for example built with Python `shlex.join`, because the wrapper splits `SSH_ORIGINAL_COMMAND` with `shlex` rather than a shell. A remote `resource --view preview` returns `data_base64` and `byte_size` instead of `path`. The client decodes it locally.
 
 ## Optional semantic endpoints
 
 Set `semantic.embed.tier` and `semantic.rerank.tier` independently in `config.json`. Each defaults to `tier1` (loopback). Use `tier2` for an operator-owned LAN or tailnet endpoint. Both tiers require direct connectivity and bypass environment proxies. For `tier3`, put exact native usernames or stable `chat_id` strings in the shared `semantic.egress_allowlist` array. An absent or empty array disables all Tier 3 requests, including query encoding.
 
 - `semantic.embed` supports `query_timeout_seconds`, `max_text_chars`, `background_batch` and `background_days`. Tier 3 query encoding requires an allowed, readable vector within the current filters.
+- `semantic.embed.profile` names a caller profile. Backfill and `index --embed` then embed only chats that profile can read. Skipped chats keep keyword search, and vectors created earlier stay in place. An unknown name stops embedding with `config_invalid`.
 - `semantic.rerank` supports `top_n` (up to 30), `batch_size` and `max_text_chars`. Use `--rerank` for a single search or enable `semantic.rerank_default` for `auto`. Tier 3 skips the request if none of the first `top_n` hits qualify. Other hits keep their original positions.
 
 Steward reloads semantic settings when the modification time of `config.json` changes. Embedding backfill checkpoints each batch, newest first. To process up to ten eligible windows from the last 90 days, run

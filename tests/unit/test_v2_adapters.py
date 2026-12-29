@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -94,13 +95,54 @@ class SshReadonlyAdapterTests(unittest.TestCase):
             "read wxid_allowed --home=/tmp/other",
             "resource sgmsg_abc --stage-dir /tmp",
             "resource sgmsg_abc --view path",
-            "resource sgmsg_abc --view=preview",
+            "resource sgmsg_abc --view=path",
+            "resource sgmsg_abc --view text --view path",
             "status --help",
         ):
             with self.subTest(bad=bad):
                 rc, _, err = self._run(base, bad)
                 self.assertEqual(rc, 2)
                 self.assertIn(json.loads(err)["error"], {"access_denied", "invalid_argument"})
+
+    def test_rejects_abbreviated_flags_before_they_reach_the_engine(self) -> None:
+        base = ["--home", str(self.client_home), "--profile", "peer"]
+        with mock.patch.object(
+            self.svc.resources, "resource", return_value=({"view": "meta"}, [])
+        ) as m_res:
+            for bad in (
+                "resource sgmsg_abc --stage /tmp",
+                "resource sgmsg_abc --stage-d=/tmp",
+                "resource sgmsg_abc --vi path",
+                "resource sgmsg_abc --vie=path",
+                "status --he",
+            ):
+                with self.subTest(bad=bad):
+                    usage = io.StringIO()
+                    with redirect_stderr(usage), self.assertRaises(SystemExit) as ctx:
+                        self._run(base, bad)
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn("unrecognized arguments", usage.getvalue())
+            m_res.assert_not_called()
+
+    def test_remote_preview_is_always_returned_inline(self) -> None:
+        base = ["--home", str(self.client_home), "--profile", "peer"]
+        payload = {"view": "preview", "mime": "image/png", "data_base64": "iVBORw0KGgo="}
+        for command in (
+            "resource sgmsg_abc --view preview",
+            "resource --view=preview -- sgmsg_abc",
+            "resource sgmsg_abc --view meta --view preview --inline",
+        ):
+            with self.subTest(command=command):
+                with mock.patch.object(
+                    self.svc.resources, "resource", return_value=(payload, [])
+                ) as m_res:
+                    rc, out, err = self._run(base, command)
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(json.loads(out.strip())["data_base64"], "iVBORw0KGgo=")
+                    self.assertEqual(m_res.call_args.args[0], "sgmsg_abc")
+                    self.assertEqual(m_res.call_args.kwargs["view"], "preview")
+                    self.assertTrue(m_res.call_args.kwargs["inline"])
+                    self.assertIsNone(m_res.call_args.kwargs["stage_dir"])
 
     def test_strips_leading_sightglass_and_enforces_pinned_profile_acl(self) -> None:
         base = ["--home", str(self.client_home), "--profile", "peer"]

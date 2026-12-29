@@ -10,8 +10,8 @@ Sightglass v2 collapses the retired v0.4 dual-host (`Mac Edge + Linux Core` / `w
 | `v2/snapshot.py` | `SnapshotPublisher`: `ulimit -f 0` `/bin/cp -c` (with in-process `clonefile` fallback), `ATTR_CMNEXT_CLONEID` check, plaintext rejection, `renamex_np(RENAME_SWAP)` |
 | `v2/engine.py` | Version-decoupled page-1 HMAC/schema probe, cached read-only SQLCipher handles (Mode A), lazy CoW-staged decryption + raw SQLCipher 4 fallback (Mode B), `v6.r2` `Name2Id` attribution, O(limit) SQL reads |
 | `v2/parser.py`, `v2/ids.py`, `v2/url_redaction.py` | Zstd decompression, quote replies, bounded `<recordinfo>` forwarding (256 KiB / 8 items), `sgchat_`/`sgmsg_` IDs, default URL redaction |
-| `v2/resources.py` | Private SHA-256 `cas/`, V2 `.dat` image decoding, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcripts, `0400` `--stage-dir` delivery |
-| `v2/search.py` | 20-min / 8–15-msg / 2-msg-overlap window slicer, FTS5 CJK 1/2/3-gram + ASCII BM25, `float16` vectors (Accelerate SIMD + portable fallback), RRF, optional reranker, 3-tier egress guard |
+| `v2/resources.py` | Private SHA-256 `cas/`, V2 `.dat` image decoding, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcripts, `0400` `--stage-dir` delivery, bounded base64 `--inline` previews |
+| `v2/search.py` | 20-min / 8–15-msg / 2-msg-overlap window slicer, FTS5 CJK 1/2/3-gram + ASCII BM25, `float16` vectors (Accelerate SIMD + portable fallback), RRF, optional reranker, 3-tier egress guard, optional `semantic.embed.profile` chat filter |
 | `v2/steward.py` | Periodic snapshot refresh, optional `SourceAccessLease`, owner-only `query.sock` broker (`0600`, peer-UID check) |
 | `v2/cli.py`, `v2/ssh_readonly.py`, `v2/mcp.py` | Stateless JSONL CLI, non-shell SSH `ForceCommand`, and `< 200`-line 5-tool stdio MCP bridge |
 | `v2/compact.py` | Shared client defaults and [compact projections](MCP-CONTRACT.md) of authorized rows. For context windows, the client can request `time_hints`. The engine checks adjacent timestamps in its existing read and marks eligible neighbors with an internal `_time_anchor` flag. The client consumes the flag before rendering. |

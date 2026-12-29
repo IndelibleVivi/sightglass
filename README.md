@@ -61,7 +61,7 @@ Stdout emits strict UTF-8 JSONL (zero rows and exit `0` when nothing matches). E
 | `sightglass groups` | Search group chats by remark, title, or `@chatroom` ID (`--query Q`) |
 | `sightglass read <chat>` | Chronological messages with `v6.r2` `Name2Id` attribution, replies, bounded forwarded `<recordinfo>`, and attachments (`--limit`, `--hours`, `--around`, `--after`, `--before`, `--context 20`, `--speaker`, `--raw-urls`, `--refresh`) |
 | `sightglass search <query...>` | Dialogue-window search, defaulting to `--scope all` so direct chats are never dropped (`--chats`, `--days 30`, `--after`, `--before`, `--mode auto\|lexical\|hybrid\|semantic`, `--rerank`, `--window 3`, `--limit 30`, `--raw-urls`) |
-| `sightglass resource <msg_id>` | Private SHA-256 CAS lookup, V2 `.dat` image decode, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcription, and read-only `--stage-dir DIR` (`0400`) delivery (`--index 0`, `--view meta\|path\|text\|preview`) |
+| `sightglass resource <msg_id>` | Private SHA-256 CAS lookup, V2 `.dat` image decode, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcription, read-only `--stage-dir DIR` (`0400`) delivery, and base64 `--inline` previews (`--index 0`, `--view meta\|path\|text\|preview`) |
 | `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90`, `--after`, `--chats`, `--embed`, `--embed-limit N`, `--rebuild`) |
 | `sightglass steward` | Run the resident APFS snapshot publisher and `query.sock` broker (`--source-root`, `--keys-file`, `--interval 300`, `--once`) |
 
@@ -87,7 +87,7 @@ When the vector index or encoder is unavailable, `auto` and `hybrid` use keyword
 
 ## Thin adapters
 
-- `sightglass-ssh-readonly --profile <name>` binds SSH `authorized_keys` `ForceCommand` without invoking a shell, enforcing non-owner least-privilege ACLs, blocking `steward`/`index`/`--home`/`--profile`/`--stage-dir`, and restricting `resource --view` to `meta` or `text`.
+- `sightglass-ssh-readonly --profile <name>` binds SSH `authorized_keys` `ForceCommand` without invoking a shell, enforcing non-owner least-privilege ACLs, blocking `steward`/`index`/`--home`/`--profile`/`--stage-dir`, rejecting abbreviated options, and restricting `resource --view` to `meta`, `text` or `preview`. Previews return the image bytes inline as base64 instead of a Mac path.
 - `sightglass-mcp` is a stateless stdio bridge (`< 200` lines) exposing five read-only tools: `wechat_status`, `wechat_sessions`, `wechat_read`, `wechat_search`, and `wechat_resource`.
 
 ## macOS native setup

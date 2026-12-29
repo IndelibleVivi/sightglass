@@ -64,7 +64,7 @@ CLI 自身不保存业务状态，按以下顺序选择执行通道：
 
 ### 1.3 跨设备与宿主薄适配
 
-- **Tailnet / SSH `ForceCommand`（`sightglass-ssh-readonly`）**：为远端对等节点（remote peer over tailnet）配置独立 SSH 公钥，在 `authorized_keys` 中绑定 `command="..."` 并开启 `no-pty`、`no-port-forwarding`。该包装脚本不拼接 shell，只接受受约束的只读子命令参数，按命名 caller profile 强制执行会话白名单/黑名单、单次行数上限与 `--raw-urls` 开关。Mac 离线或休眠时直接返回传输层离线错误，不在远端缓存或冒充最新副本。
+- **Tailnet / SSH `ForceCommand`（`sightglass-ssh-readonly`）**：为远端对等节点（remote peer over tailnet）配置独立 SSH 公钥，在 `authorized_keys` 中绑定 `command="..."` 并开启 `no-pty`、`no-port-forwarding`。该包装脚本不拼接 shell，只接受受约束的只读子命令参数，按命名 caller profile 强制执行会话白名单/黑名单、单次行数上限与 `--raw-urls` 开关。参数只认完整拼写，缩写一律拒绝。`resource` 只开放 `meta`、`text` 与 `preview`，其中 `preview` 固定以 `--inline` 返回 base64 字节，远端拿不到 Mac 本机路径。Mac 离线或休眠时直接返回传输层离线错误，不在远端缓存或冒充最新副本。
 - **可选薄封装 MCP（`sightglass-mcp`）**：面向仅支持 MCP 的客户端，保留不超过约 200 行的无状态 stdio 桥接，直接映射 `wechat_status`、`wechat_sessions`、`wechat_read`、`wechat_search`、`wechat_resource` 五个只读工具。桥接层不维护服务端游标、`ack_delivery_id` 或独立数据库，也不含任何 SQL、解析或身份合并逻辑。
 
 ---
@@ -89,7 +89,7 @@ stdout 严格只输出 UTF-8 JSONL（每行一条完整 JSON 对象）；查询�
 | `sightglass groups` | `[--query Q]` | 按群备注、群名或 `@chatroom` ID 检索群聊；无名群保留稳定编号与原始 ID。 |
 | `sightglass read <chat>` | `[--limit 100] [--hours H] [--around TS_OR_MSG_ID] [--after TS] [--before TS] [--context 20] [--speaker WHO] [--raw-urls] [--refresh]` | 按时间正序输出指定会话消息。`--around` 以时间戳或 `sgmsg_...` ID 为锚点向前后各取 `--context` 条，解决大群搜索后无法展开后续讨论的问题；`--speaker` 按已验证成员身份过滤；私聊优先依据同分片 `Name2Id` 映射判断发送方，无法核实时保持未解析状态而不误标为本人。每行固定输出 `time`、`msg_id`、`chat_id`、`chat`、`sender_id`、`sender`、`kind`、`text`，存在时附带 `reply_to`、有界 `forwarded_items` 与 `resources` 数组（绝不丢弃附件元数据）。 |
 | `sightglass search <query...>` | `[--scope all\|groups\|direct] [--chats A,B] [--days 30] [--after TS] [--before TS] [--mode auto\|lexical\|hybrid\|semantic] [--rerank] [--window 3] [--limit 30] [--raw-urls]` | **默认 `--scope all`，同时覆盖私聊与群聊**（避免静默漏掉私聊）。返回按相关性排序的命中窗口，每行含 `chat_id`、`chat`、`focus_msg_id`、`window_start`、`window_end`、`score`、`retrieval_mode`、窗口内消息列表以及可直接复用的 `read_around` 建议参数。无结果不等于全历史不存在，stderr 或诊断元数据须保留时间窗与索引覆盖信息。 |
-| `sightglass resource <msg_id>` | `[--index 0] [--view meta\|path\|text\|preview] [--stage-dir DIR]` | 按消息与序号解析附件。命中私有 CAS（`~/.sightglass/cas/sha256/...`）时直接复用；冷附件由 Steward 按需从 `msg/file`、V2 `.dat`（`msg/attach`）解码或经 macOS `SpeechAnalyzer` 将 SILK 语音转为带标注的文本派生结果。`--stage-dir DIR` 将只读副本克隆或复制到调用方获准访问的沙盒目录，供无家目录权限的任务读取 PDF 或图片。 |
+| `sightglass resource <msg_id>` | `[--index 0] [--view meta\|path\|text\|preview] [--stage-dir DIR] [--inline]` | 按消息与序号解析附件。命中私有 CAS（`~/.sightglass/cas/sha256/...`）时直接复用；冷附件由 Steward 按需从 `msg/file`、V2 `.dat`（`msg/attach`）解码或经 macOS `SpeechAnalyzer` 将 SILK 语音转为带标注的文本派生结果。`--stage-dir DIR` 将只读副本克隆或复制到调用方获准访问的沙盒目录，供无家目录权限的任务读取 PDF 或图片。`--inline` 只能与 `--view preview` 同用，不能与 `--stage-dir` 同用：图片或 PDF 首页预览以 `data_base64` 和 `byte_size` 随结果返回（单次不超过 12 MiB），不输出 `path`。 |
 
 ### 2.3 精简阅读
 
@@ -144,6 +144,8 @@ v2 默认以**对话窗口（dialogue window）**为最小语义检索单元：�
 | Tier 3 · 外部托管 API（严格 opt-in） | 第三方托管模型 | 仅白名单文本与有合规候选的 query | 仅限显式写入 `semantic.egress_allowlist` 的精确会话列表，默认关闭 |
 
 `semantic.embed.tier` 与 `semantic.rerank.tier` 独立生效。Tier 3 按原生 username 或稳定 `chat_id` 精确匹配。查询向量请求需要在当前 profile、会话范围和时间范围内至少有一个获准向量。重排请求只包含前 `top_n` 中获准的窗口，并只在这些窗口原有的位置之间交换顺序。对应步骤缺少合规候选时，连查询本身也留在本地。
+
+`semantic.embed.profile` 可填一个已配置的 caller profile 名称，此后只为该 profile 可读的会话生成向量，后台回填和 `index --embed` 都遵守这一限制。被跳过的会话仍进入词法索引，此前已经生成的向量继续保留。名称写错时停止全部向量编码，并报 `config_invalid`，不会退回为全部编码。
 
 ---
 

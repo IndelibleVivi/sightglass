@@ -59,6 +59,9 @@ class _SemanticPolicy:
     rerank: dict[str, Any]
     rerank_default: bool
     egress_allowlist: frozenset[str]
+    # `semantic.embed.profile` limits embedding to windows that caller profile can read.
+    embed_profile: CallerProfile | None = None
+    embed_profile_invalid: bool = False
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> _SemanticPolicy:
@@ -70,11 +73,23 @@ class _SemanticPolicy:
         chats = semantic.get("egress_allowlist")
         if not isinstance(chats, list):
             chats = []
+        embed_profile: CallerProfile | None = None
+        embed_profile_invalid = False
+        profile_name = embed.get("profile") if isinstance(embed, dict) else None
+        if profile_name is not None:
+            try:
+                if not isinstance(profile_name, str) or not profile_name:
+                    raise V2Error("config_invalid", "semantic.embed.profile must be a name")
+                embed_profile = CallerProfile.from_config(config, profile_name)
+            except V2Error:
+                embed_profile_invalid = True
         return cls(
             embed=dict(embed) if isinstance(embed, dict) else None,
             rerank=dict(rerank) if isinstance(rerank, dict) else {},
             rerank_default=bool(semantic.get("rerank_default")),
             egress_allowlist=frozenset(item for item in chats if isinstance(item, str) and item),
+            embed_profile=embed_profile,
+            embed_profile_invalid=embed_profile_invalid,
         )
 
     def permits(self, endpoint: dict[str, Any] | None, row: sqlite3.Row) -> bool:
@@ -84,6 +99,13 @@ class _SemanticPolicy:
         return tier == "tier3" and (
             row["chat_username"] in self.egress_allowlist or row["chat_id"] in self.egress_allowlist
         )
+
+    def embeds(self, row: sqlite3.Row) -> bool:
+        if self.embed_profile is not None and not self.embed_profile.permits_chat(
+            str(row["chat_username"]), str(row["chat_id"])
+        ):
+            return False
+        return self.permits(self.embed, row)
 
 
 class _VImageBuffer(ctypes.Structure):
@@ -848,6 +870,12 @@ class V2SearchIndex:
             policy = self._policy
             if not self._has_encoder(policy):
                 raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
+            if policy.embed_profile_invalid:
+                # Embedding everything would ignore the operator's exclusions, so stop instead.
+                raise V2Error(
+                    "config_invalid",
+                    "semantic.embed.profile must name a configured caller profile",
+                )
             recipe = self._recipe_id(policy)
             with self._sync_lock:
                 conn = self._connect()
@@ -881,7 +909,7 @@ class V2SearchIndex:
                 (int(row["window_row"]), str(row["rendered_text"]))
                 for row in pending
                 if (not chats or str(row["chat_username"]) in chats or str(row["chat_id"]) in chats)
-                and policy.permits(policy.embed, row)
+                and policy.embeds(row)
             ]
             if max_windows is not None and max_windows > 0:
                 eligible = eligible[: int(max_windows)]

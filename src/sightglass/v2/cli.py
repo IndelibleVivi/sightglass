@@ -236,10 +236,11 @@ def _emit_rows(
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(*, allow_abbrev: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sightglass",
         description="Sightglass v2 stateless local-first WeChat reader CLI",
+        allow_abbrev=allow_abbrev,
     )
     parser.add_argument(
         "--home", help="Sightglass home directory (default: $SIGHTGLASS_HOME or ~/.sightglass)"
@@ -252,12 +253,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"sightglass {V2_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser(
-        "status", help="Report snapshot, shard, broker, CAS, and index status"
-    )
+    def add_command(name: str, help_text: str) -> argparse.ArgumentParser:
+        # Restricted adapters disable prefix matching so filtered flags keep one spelling.
+        return sub.add_parser(name, help=help_text, allow_abbrev=allow_abbrev)
+
+    p_status = add_command("status", "Report snapshot, shard, broker, CAS, and index status")
     p_status.add_argument("--diagnostic", action="store_true")
 
-    p_sessions = sub.add_parser("sessions", help="List recent direct and group conversations")
+    p_sessions = add_command("sessions", "List recent direct and group conversations")
     p_sessions.add_argument("--limit", type=int, default=None)
     p_sessions.add_argument("--kind", choices=("all", "direct", "group"), default="all")
     p_sessions.add_argument("--refresh", action="store_true")
@@ -265,13 +268,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--compact", action="store_true", help="Omit raw IDs and default to 8 chats"
     )
 
-    p_contacts = sub.add_parser("contacts", help="Search contacts without merging homonyms")
+    p_contacts = add_command("contacts", "Search contacts without merging homonyms")
     p_contacts.add_argument("--query", default=None)
 
-    p_groups = sub.add_parser("groups", help="Search group chats")
+    p_groups = add_command("groups", "Search group chats")
     p_groups.add_argument("--query", default=None)
 
-    p_read = sub.add_parser("read", help="Read messages chronologically from one conversation")
+    p_read = add_command("read", "Read messages chronologically from one conversation")
     p_read.add_argument("chat")
     p_read.add_argument("--limit", type=int, default=None)
     p_read.add_argument("--hours", type=float, default=None)
@@ -288,17 +291,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Group messages in one JSONL row with previews (default 20, context 3)",
     )
 
-    p_res = sub.add_parser(
-        "resource", help="Resolve, decode, transcribe, or stage a message attachment"
-    )
+    p_res = add_command("resource", "Resolve, decode, transcribe, or stage a message attachment")
     p_res.add_argument("msg_id")
     p_res.add_argument("--index", type=int, default=0)
     p_res.add_argument("--view", choices=("meta", "path", "text", "preview"), default="meta")
     p_res.add_argument("--stage-dir", default=None)
-
-    p_search = sub.add_parser(
-        "search", help="Search dialogue windows across direct and group chats"
+    p_res.add_argument(
+        "--inline",
+        action="store_true",
+        help="With --view preview, return the preview bytes as base64 instead of a local path",
     )
+
+    p_search = add_command("search", "Search dialogue windows across direct and group chats")
     p_search.add_argument("query", nargs="+")
     p_search.add_argument("--scope", choices=("all", "groups", "direct"), default="all")
     p_search.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
@@ -319,7 +323,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Show short hits with focus IDs (default 5, window 1)",
     )
 
-    p_index = sub.add_parser("index", help="Build or update local dialogue-window search index")
+    p_index = add_command("index", "Build or update local dialogue-window search index")
     p_index.add_argument("--days", type=int, default=90)
     p_index.add_argument("--after", default=None)
     p_index.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
@@ -327,9 +331,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--embed-limit", type=int, default=None)
     p_index.add_argument("--rebuild", action="store_true")
 
-    p_steward = sub.add_parser(
-        "steward", help="Run the resident snapshot Steward and query.sock broker"
-    )
+    p_steward = add_command("steward", "Run the resident snapshot Steward and query.sock broker")
     p_steward.add_argument("--source-root", default=None)
     p_steward.add_argument("--keys-file", default=None)
     p_steward.add_argument("--interval", type=int, default=300)
@@ -368,6 +370,7 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "index": args.index,
             "view": args.view,
             "stage_dir": args.stage_dir,
+            "inline": bool(args.inline),
         }
     elif cmd == "search":
         chats = [x.strip() for x in args.chats.split(",") if x.strip()] if args.chats else None
@@ -404,10 +407,11 @@ def run_cli(
     *,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    allow_abbrev: bool = True,
 ) -> int:
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    parser = _build_parser()
+    parser = _build_parser(allow_abbrev=allow_abbrev)
     args = parser.parse_args(argv)
     home = V2Home.resolve(args.home)
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -399,6 +400,50 @@ class ImageStageTests(unittest.TestCase):
                             self.assertEqual(path.stat().st_mode & 0o777, 0o400)
                             self.assertEqual(result["cached"], n > 0)
                     decode.assert_called_once()
+
+    def test_inline_preview_returns_bytes_without_local_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            engine = mock.Mock(source_root=None)
+            manager = V2ResourceManager(home, engine)
+            rec = mock.Mock(
+                msg_id=encode_msg_id("fixture", "s", (7,)),
+                chat_username="fixture",
+                is_group=False,
+                sender_id="example",
+                local_type=3,
+                content_type=0,
+                raw_content="<msg><img/></msg>",
+            )
+            engine.locate_message_raw.return_value = (rec, [])
+            data = _png_bytes()
+            with (
+                mock.patch.object(
+                    manager, "_resolve_image_bytes", return_value=(data, "fixture.img")
+                ),
+                mock.patch("sightglass.v2.resources.shutil.which", return_value=None),
+            ):
+                owner = CallerProfile.owner_default()
+                result, _ = manager.resource(rec.msg_id, owner, view="preview", inline=True)
+                self.assertNotIn("path", result)
+                self.assertNotIn(root, json.dumps(result))
+                self.assertEqual(result["mime"], "image/png")
+                self.assertEqual(result["byte_size"], len(data))
+                self.assertEqual(base64.b64decode(result["data_base64"]), data)
+
+                for view, stage in (("path", None), ("meta", None), ("preview", root)):
+                    with self.subTest(view=view, stage=stage):
+                        with self.assertRaises(V2Error) as ctx:
+                            manager.resource(
+                                rec.msg_id, owner, view=view, stage_dir=stage, inline=True
+                            )
+                        self.assertEqual(ctx.exception.code, "invalid_argument")
+
+                with mock.patch("sightglass.v2.resources._INLINE_PREVIEW_MAX_BYTES", 16):
+                    with self.assertRaises(V2Error) as ctx:
+                        manager.resource(rec.msg_id, owner, view="preview", inline=True)
+                    self.assertEqual(ctx.exception.code, "resource_blocked")
 
 
 class KeylessBrokerTests(unittest.TestCase):
