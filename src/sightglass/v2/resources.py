@@ -266,7 +266,8 @@ class V2ResourceManager:
             raise V2Error("resource_unavailable", f"file store missing for {month}")
         suffix = Path(spec.filename).suffix
         stem = spec.filename[: -len(suffix)] if suffix else spec.filename
-        numbered = re.compile(rf"^{re.escape(stem)} \(([1-9]\d*)\){re.escape(suffix)}$")
+        # WeChat 4.x stores duplicates as `name(1).pdf`; older builds used `name (1).pdf`.
+        numbered = re.compile(rf"^{re.escape(stem)} ?\(([1-9]\d*)\){re.escape(suffix)}$")
         candidates: list[Path] = []
         for entry in sorted(folder.iterdir()):
             if entry.name == spec.filename or numbered.fullmatch(entry.name):

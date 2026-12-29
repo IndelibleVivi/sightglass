@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -28,7 +29,7 @@ from sightglass.v2.ids import (
     parse_timestamp,
     unnamed_group_label,
 )
-from sightglass.v2.parser import parse_v2_message
+from sightglass.v2.parser import ResourceSpec, parse_v2_message
 from sightglass.v2.resources import V2ResourceManager
 from sightglass.v2.steward import StewardService
 from sightglass.v2.url_redaction import redact_text_urls, redact_url
@@ -444,6 +445,38 @@ class ImageStageTests(unittest.TestCase):
                     with self.assertRaises(V2Error) as ctx:
                         manager.resource(rec.msg_id, owner, view="preview", inline=True)
                     self.assertEqual(ctx.exception.code, "resource_blocked")
+
+
+class FileCandidateTests(unittest.TestCase):
+    def test_numbered_duplicates_with_or_without_space_are_verified(self) -> None:
+        good = b"%PDF-1.4 synthetic current revision"
+        with tempfile.TemporaryDirectory() as root:
+            account = Path(root) / "account"
+            month_dir = account / "msg" / "file" / "2024-12"
+            month_dir.mkdir(parents=True)
+            (month_dir / "report.pdf").write_bytes(b"%PDF-1.4 synthetic older revision")
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            engine = mock.Mock(source_root=account / "db_storage", timezone="Asia/Shanghai")
+            manager = V2ResourceManager(home, engine)
+            rec = mock.Mock(create_time=1_735_000_000)
+            spec = ResourceSpec(
+                index=0,
+                kind="file",
+                filename="report.pdf",
+                declared_size=len(good),
+                declared_hash=hashlib.md5(good).hexdigest(),
+            )
+            for duplicate in ("report(2).pdf", "report (3).pdf"):
+                with self.subTest(duplicate=duplicate):
+                    target = month_dir / duplicate
+                    target.write_bytes(good)
+                    self.assertEqual(manager._resolve_file_bytes(rec, spec), (good, "report.pdf"))
+                    target.unlink()
+            (month_dir / "report(2)x.pdf").write_bytes(good)
+            with self.assertRaises(V2Error) as ctx:
+                manager._resolve_file_bytes(rec, spec)
+            self.assertEqual(ctx.exception.code, "resource_blocked")
 
 
 class KeylessBrokerTests(unittest.TestCase):

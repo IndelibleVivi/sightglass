@@ -28,7 +28,9 @@ uv pip install --python "$RUNTIME_DIR/.venv/bin/python" --no-deps dist/sightglas
 
 ## LaunchAgent (`com.indeliblevivi.sightglass.steward`)
 
-Invoke Python directly (`ProgramArguments`: `["$RUNTIME_DIR/.venv/bin/python", "-m", "sightglass.v2.cli", "steward"]`), set `LimitLoadToSessionType=Aqua`, `RunAtLoad=true`, `KeepAlive=true`, and logs under `~/.sightglass/logs/`. Symlink `~/.local/bin/{sightglass,sightglass-mcp,sightglass-ssh-readonly}` to the installed venv binaries.
+Invoke Python directly (`ProgramArguments`: `["$RUNTIME_DIR/.venv/bin/python", "-m", "sightglass.v2.cli", "steward"]`), set `LimitLoadToSessionType=Aqua`, `RunAtLoad=true`, `KeepAlive=true`, and logs under `~/.sightglass/logs/`. launchd's default `PATH` omits Homebrew, so set `EnvironmentVariables` `PATH` to include `/opt/homebrew/bin`. Otherwise Steward cannot find `pdftotext` or `pdftoppm`, and PDF text silently falls back to the minimal parser. Symlink `~/.local/bin/{sightglass,sightglass-mcp,sightglass-ssh-readonly}` to the installed venv binaries.
+
+The voice helper never downloads speech assets on the request path. Run it once by hand with `--install-assets --locale zh-CN` (or the configured `voice_locale`). Until then, voice reads fail with `not_installed`.
 
 ## SSH `ForceCommand`
 
