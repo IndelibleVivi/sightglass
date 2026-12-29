@@ -598,6 +598,74 @@ class HybridSearchBehaviorTests(unittest.TestCase):
         idx.update_config({"semantic": {"embed": {"tier": "tier1", "model": "fake"}}})
         self.assertEqual(idx.embed_missing(), 2)
 
+    def test_embed_profile_drops_vectors_it_no_longer_permits(self) -> None:
+        def fake_embed(texts: Sequence[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        embed = {"tier": "tier1", "model": "fake"}
+        idx = V2SearchIndex(self.home, config={"semantic": {"embed": embed}}, embed_fn=fake_embed)
+        self.assertEqual(idx.sync_windows(self.engine, embed=True)["dense_windows"], 3)  # type: ignore[arg-type]
+        stride = 4 * 2
+
+        def slots() -> dict[str, int]:
+            conn = idx._connect()
+            try:
+                return {
+                    str(row["window_id"]): int(row["vec_slot"])
+                    for row in conn.execute("SELECT window_id, vec_slot FROM windows")
+                }
+            finally:
+                conn.close()
+
+        def chat_of(window_id: str) -> str:
+            conn = idx._connect()
+            try:
+                row = conn.execute(
+                    "SELECT chat_id FROM windows WHERE window_id = ?", (window_id,)
+                ).fetchone()
+                return str(row["chat_id"])
+            finally:
+                conn.close()
+
+        before = slots()
+        raw_before = idx.vec_path.read_bytes()
+        idx.update_config(
+            {
+                "profiles": {
+                    "reader": {"mode": "all_except_denylist", "deny_chats": [self.group.username]}
+                },
+                "semantic": {"embed": {**embed, "profile": "reader"}},
+            }
+        )
+        self.assertEqual(idx.embed_missing(), 0)
+        after = slots()
+        raw_after = idx.vec_path.read_bytes()
+        self.assertEqual(len(raw_after), len(raw_before))
+        for window_id, slot in before.items():
+            with self.subTest(window_id=window_id):
+                span = slice(slot * stride, (slot + 1) * stride)
+                if chat_of(window_id) == self.group.chat_id:
+                    self.assertEqual(after[window_id], -1)
+                    self.assertEqual(raw_after[span], bytes(stride))
+                else:
+                    self.assertEqual(after[window_id], slot)
+                    self.assertEqual(raw_after[span], raw_before[span])
+
+        rows, _ = idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "拉面",
+            CallerProfile.owner_default(),
+            days=0,
+            mode="semantic",
+            auto_sync=False,
+        )
+        self.assertNotIn(self.group.chat_id, {row["chat_id"] for row in rows})
+
+        # Lifting the exclusion re-embeds the dropped windows into new slots.
+        idx.update_config({"semantic": {"embed": embed}})
+        self.assertEqual(idx.embed_missing(), 2)
+        self.assertEqual(len(idx.vec_path.read_bytes()), 5 * stride)
+
     def test_unknown_embed_profile_stops_embedding(self) -> None:
         calls: list[Sequence[str]] = []
 

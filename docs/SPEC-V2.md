@@ -145,7 +145,7 @@ v2 默认以**对话窗口（dialogue window）**为最小语义检索单元：�
 
 `semantic.embed.tier` 与 `semantic.rerank.tier` 独立生效。Tier 3 按原生 username 或稳定 `chat_id` 精确匹配。查询向量请求需要在当前 profile、会话范围和时间范围内至少有一个获准向量。重排请求只包含前 `top_n` 中获准的窗口，并只在这些窗口原有的位置之间交换顺序。对应步骤缺少合规候选时，连查询本身也留在本地。
 
-`semantic.embed.profile` 可填一个已配置的 caller profile 名称，此后只为该 profile 可读的会话生成向量，后台回填和 `index --embed` 都遵守这一限制。被跳过的会话仍进入词法索引，此前已经生成的向量继续保留。名称写错时停止全部向量编码，并报 `config_invalid`，不会退回为全部编码。
+`semantic.embed.profile` 可填一个已配置的 caller profile 名称，此后只为该 profile 可读的会话生成向量，后台回填和 `index --embed` 都遵守这一限制。被跳过的会话仍进入词法索引，它们已有的向量在下一次向量编码时解除引用并清零；槽位编号不变，回收文件空间需要 `index --rebuild`。名称写错时停止全部向量编码，并报 `config_invalid`，不会退回为全部编码。
 
 ---
 

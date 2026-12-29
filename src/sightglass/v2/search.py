@@ -855,6 +855,39 @@ class V2SearchIndex:
             "warnings": warnings,
         }
 
+    def _drop_excluded_vectors(
+        self, conn: sqlite3.Connection, policy: _SemanticPolicy, dim: int
+    ) -> int:
+        """Unlink and zero vectors for windows the current embed policy no longer permits.
+
+        Slots are never renumbered, so lock-free searches and later appends stay aligned.
+        """
+        drop = [
+            (int(row["window_row"]), int(row["vec_slot"]))
+            for row in conn.execute(
+                "SELECT window_row, vec_slot, chat_username, chat_id FROM windows "
+                "WHERE vec_slot >= 0"
+            ).fetchall()
+            if not policy.embeds(row)
+        ]
+        if not drop:
+            return 0
+        conn.executemany(
+            "UPDATE windows SET vec_slot = -1 WHERE window_row = ? AND vec_slot = ?", drop
+        )
+        conn.commit()
+        if self.vec_path.is_file():
+            stride = dim * 2
+            fd = os.open(self.vec_path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                zeros = bytes(stride)
+                for _, slot in drop:
+                    os.pwrite(fd, zeros, slot * stride)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return len(drop)
+
     def embed_missing(
         self,
         *,
@@ -890,6 +923,8 @@ class V2SearchIndex:
                         conn.execute("DELETE FROM meta WHERE key IN ('embed_dim', 'embed_recipe')")
                         conn.commit()
                         dim = 0
+                    elif dim > 0:
+                        self._drop_excluded_vectors(conn, policy, dim)
                     if after_ts is not None and after_ts > 0:
                         pending = conn.execute(
                             "SELECT window_row, chat_username, chat_id, rendered_text FROM windows "
