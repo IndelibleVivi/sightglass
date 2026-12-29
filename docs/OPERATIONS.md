@@ -9,7 +9,7 @@ All private directories are `0700`; private files (`config.json`, `keys.json`, `
 - `db_snapshot/` — APFS CoW encrypted shards, `-wal` companions, and `.sightglass-snapshot.json`.
 - `cas/` — Content-addressed SHA-256 blobs, bindings, previews, and derived voice transcripts.
 - `index/` — Rebuildable `semantic.sqlite` (FTS5 1/2/3-gram + window metadata) and `vectors.f16`.
-- `query.sock` — Owner-only Unix socket served by Steward (`SIGHTGLASS_SOCKET` may point directly to it inside strict sandboxes that deny metadata/read access to `$SIGHTGLASS_HOME`).
+- `query.sock` — Owner-only Unix socket served by Steward. Set `SIGHTGLASS_SOCKET` in a sandbox to reach a specific socket. Setting it for Steward also overrides its bind path. The synthetic example always uses its own temporary socket and profile.
 
 ## Isolated non-editable wheel install (internal APFS)
 
@@ -42,7 +42,12 @@ Define the `peer` profile under `config.json` `profiles` (non-owner profiles def
 
 ## Optional semantic endpoints
 
-Configure `semantic.embed` (`tier`: `tier1` loopback default, `tier2` LAN/tailnet, or `tier3` with explicit `semantic.egress_allowlist`; supports `query_timeout_seconds`, `max_text_chars`, `background_batch`, and `background_days`) and optional `semantic.rerank` (`top_n`, `batch_size`, `max_text_chars`). Steward hot-reloads `config.json` on `mtime` change without requiring a restart, and embeddings checkpoint newest-first per batch:
+Set `semantic.embed.tier` and `semantic.rerank.tier` independently in `config.json`. Each defaults to `tier1` (loopback). Use `tier2` for an operator-owned LAN or tailnet endpoint. Both tiers require direct connectivity and bypass environment proxies. For `tier3`, put exact native usernames or stable `chat_id` strings in the shared `semantic.egress_allowlist` array. An absent or empty array disables all Tier 3 requests, including query encoding.
+
+- `semantic.embed` supports `query_timeout_seconds`, `max_text_chars`, `background_batch` and `background_days`. Tier 3 query encoding requires an allowed, readable vector within the current filters.
+- `semantic.rerank` supports `top_n` (up to 30), `batch_size` and `max_text_chars`. Use `--rerank` for a single search or enable `semantic.rerank_default` for `auto`. Tier 3 skips the request if none of the first `top_n` hits qualify. Other hits keep their original positions.
+
+Steward reloads semantic settings when the modification time of `config.json` changes. Embedding backfill checkpoints each batch, newest first. To process up to ten eligible windows from the last 90 days, run
 
 ```bash
 sightglass index --days 90 --embed --embed-limit 10
@@ -53,3 +58,4 @@ sightglass index --days 90 --embed --embed-limit 10
 - `sightglass status --diagnostic` reports `mode` (`broker` vs `direct_snapshot`), `broker_online`, `verified_shards`, `unreadable_shards`, `last_refresh_error`, and `semantic_index` counts.
 - `key_refresh_required` on a single shard isolates that shard without blocking verified shards.
 - `steward_unavailable` means `query.sock` is offline and the caller lacks read access to `keys.json`.
+- `socket_path_in_use` means Steward found an occupied bind path. Check `SIGHTGLASS_SOCKET` and the running Steward. Startup can reclaim a stale socket owned by the current user after a refused connection.

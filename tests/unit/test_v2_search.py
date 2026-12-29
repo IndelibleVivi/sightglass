@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import httpx
 
+from sightglass.v2 import search as search_module
 from sightglass.v2.config import CallerProfile, V2Home
 from sightglass.v2.engine import ConversationEntry, RawMessageRecord
 from sightglass.v2.errors import V2Error
@@ -196,6 +199,24 @@ class WindowSlicerAndVectorTests(unittest.TestCase):
         with self.assertRaises(V2Error):
             validate_endpoint_tier("https://api.example.com/v1/embeddings", "tier1")
 
+    def test_private_inference_connects_directly_with_proxy_env(self) -> None:
+        # Inspect the actual connection target without opening a network connection.
+        with (
+            mock.patch.dict("os.environ", {"HTTP_PROXY": "http://proxy.invalid:8080"}, clear=True),
+            mock.patch("socket.create_connection", side_effect=OSError("synthetic")) as connect,
+        ):
+            for tier, host in (("tier1", "127.0.0.1"), ("tier2", "192.168.1.9")):
+                cfg = {"tier": tier, "endpoint": f"http://{host}:9000/"}
+                with self.subTest(tier=tier):
+                    with self.assertRaises(V2Error):
+                        search_module._http_embed(cfg, ["synthetic"])
+                    with self.assertRaises(V2Error):
+                        _http_rerank(cfg, "query", ["synthetic"])
+                    self.assertEqual(
+                        [c.args[0] for c in connect.call_args_list], [(host, 9000)] * 2
+                    )
+                    connect.reset_mock()
+
 
 class HybridSearchBehaviorTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -253,6 +274,165 @@ class HybridSearchBehaviorTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def _search(self, idx: V2SearchIndex, **kwargs: Any) -> list[dict[str, Any]]:
+        profile = kwargs.pop("profile", CallerProfile.owner_default())
+        return idx.search(self.engine, "方案", profile, days=0, **kwargs)[0]  # type: ignore[arg-type]
+
+    @staticmethod
+    def _http_send(
+        calls: list[tuple[str, dict[str, Any]]],
+    ) -> Callable[..., httpx.Response]:
+        def send(_client: Any, request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+            body = json.loads(request.content)
+            calls.append((str(request.url), body))
+            if "input" in body:
+                data = [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(body["input"]))]
+                return httpx.Response(200, json={"data": data}, request=request)
+            # Reverse the submitted order to distinguish a real rerank from a no-op.
+            results = [{"index": i, "score": i} for i in range(len(body["documents"]))]
+            return httpx.Response(200, json={"results": results}, request=request)
+
+        return send
+
+    def test_tier3_rerank_filters_each_chat_for_explicit_and_auto_requests(self) -> None:
+        endpoint = {"tier": "tier3", "endpoint": "https://synthetic.invalid/v1/rerank"}
+        cases = (
+            (None, set()),
+            ([], set()),
+            (["", " wxid_friend", 7, "*", self.group.name], set()),
+            ([self.direct.username], {"direct"}),
+            ([self.group.chat_id], {"group"}),
+            ([self.direct.chat_id, self.group.username], {"direct", "group"}),
+        )
+        for allowlist, allowed in cases:
+            for mode in ("lexical", "auto"):
+                with self.subTest(allowlist=allowlist, mode=mode):
+                    semantic: dict[str, Any] = {"rerank": endpoint, "rerank_default": True}
+                    if allowlist is not None:
+                        semantic["egress_allowlist"] = allowlist
+                    idx = V2SearchIndex(self.home, config={"semantic": semantic})
+                    calls: list[tuple[str, dict[str, Any]]] = []
+                    with mock.patch("httpx.Client.send", new=self._http_send(calls)):
+                        rows = self._search(idx, mode=mode, rerank=mode == "lexical")
+                    self.assertEqual(len(calls), 1 if allowed else 0)
+                    docs = [doc for _, body in calls for doc in body["documents"]]
+                    self.assertEqual(len(docs), len(allowed))
+                    self.assertEqual(any("架构迁移" in d for d in docs), "direct" in allowed)
+                    self.assertEqual(any("破防" in d for d in docs), "group" in allowed)
+                    self.assertEqual({row["kind"] for row in rows}, {"direct", "group"})
+                    for row in rows:
+                        expected = "lexical_reranked" if row["kind"] in allowed else "lexical_only"
+                        self.assertEqual(row["retrieval_mode"], expected)
+
+    def test_local_rerank_uses_its_own_tier_and_respects_top_n(self) -> None:
+        for tier in ("tier1", "tier2"):
+            with self.subTest(tier=tier):
+                config = {
+                    "semantic": {"embed": {"tier": "tier3"}, "rerank": {"tier": tier, "top_n": 1}}
+                }
+                rerank = mock.Mock(return_value=[0.9])
+                idx = V2SearchIndex(self.home, config=config, rerank_fn=rerank)
+                rows = self._search(idx, mode="lexical", rerank=True)
+                self.assertEqual(len(rerank.call_args.args[1]), 1)
+                self.assertEqual(
+                    [r["retrieval_mode"] for r in rows], ["lexical_reranked", "lexical_only"]
+                )
+
+    def test_tier3_rerank_only_swaps_allowed_positions(self) -> None:
+        extra = replace(
+            self.direct, username="wxid_friend2", chat_id=chat_id_for("wxid_friend2"), name="友人乙"
+        )
+        self.records[self.direct.username] = [_rec(self.direct, 1, 1_735_000_010, "方案A")]
+        self.records[extra.username] = [
+            _rec(extra, 5, 1_735_000_400, "第二个方案讨论在私聊里继续，准备写迁移清单")
+        ]
+        self.engine = _FakeEngine([self.direct, self.group, extra], self.records)
+        semantic = {
+            "embed": {"tier": "tier1"},
+            "rerank": {"tier": "tier3", "endpoint": "https://synthetic.invalid/v1/rerank"},
+            "egress_allowlist": [self.direct.username, extra.chat_id],
+        }
+        idx = V2SearchIndex(self.home, config={"semantic": semantic})
+        baseline = self._search(idx, mode="lexical")
+        self.assertEqual([r["kind"] for r in baseline], ["direct", "group", "direct"])
+        calls: list[tuple[str, dict[str, Any]]] = []
+        with mock.patch("httpx.Client.send", new=self._http_send(calls)):
+            rows = self._search(idx, mode="lexical", rerank=True)
+        self.assertEqual(len(calls), 1)
+        body = calls[0][1]
+        self.assertEqual(body["query"], "方案")
+        self.assertEqual(len(body["documents"]), 2)
+        self.assertNotIn("破防", str(body))
+        self.assertEqual(rows[1], baseline[1])
+        self.assertEqual([r["chat_id"] for r in rows], [r["chat_id"] for r in reversed(baseline)])
+        self.assertIn("迁移清单", rows[0]["messages"][0]["text"])
+        self.assertIn("方案A", rows[2]["messages"][0]["text"])
+
+    def test_tier3_query_requires_allowed_vectors_in_scope(self) -> None:
+        embed = {"tier": "tier3", "endpoint": "https://synthetic.invalid/v1/embeddings"}
+        cfg = {"semantic": {"embed": embed, "egress_allowlist": [self.group.username]}}
+        idx = V2SearchIndex(self.home, config=cfg)
+        calls: list[tuple[str, dict[str, Any]]] = []
+        with mock.patch("httpx.Client.send", new=self._http_send(calls)):
+            receipt = idx.sync_windows(self.engine, embed=True)  # type: ignore[arg-type]
+            self.assertEqual(receipt["embedded_windows"], 2)
+            calls.clear()
+            peer = CallerProfile(
+                name="peer", mode="allowlist", allow_chats=frozenset({self.direct.chat_id})
+            )
+            for filters in (
+                {"scope": "direct"},
+                {"chats": [self.direct.username]},
+                {"profile": peer},
+            ):
+                rows = self._search(idx, mode="auto", **filters)
+                self.assertEqual([r["retrieval_mode"] for r in rows], ["lexical_only"])
+            self.assertEqual(self._search(idx, mode="semantic", scope="direct"), [])
+            self.assertEqual(calls, [])
+            rows = self._search(idx, mode="semantic")
+            self.assertEqual([body["input"] for _, body in calls], [["方案"]])
+            self.assertEqual([r["kind"] for r in rows], ["group", "group"])
+            idx.update_config({"semantic": {"embed": embed, "egress_allowlist": []}})
+            calls.clear()
+            revoked = self._search(idx, mode="hybrid")
+            self.assertEqual(calls, [])
+            self.assertEqual([r["retrieval_mode"] for r in revoked], ["lexical_only"] * 2)
+
+    def test_reload_cannot_redirect_selected_text_or_continue_backfill(self) -> None:
+        for operation in ("rerank", "backfill", "query"):
+            with self.subTest(operation=operation):
+                key = "rerank" if operation == "rerank" else "embed"
+                local = {"tier": "tier1", "endpoint": "http://127.0.0.1:9000", "batch_size": 1}
+                remote = {"tier": "tier3", "endpoint": "https://synthetic.invalid"}
+                idx = V2SearchIndex(self.home, config={"semantic": {key: local}})
+                idx.sync_windows(self.engine, rebuild=True)  # type: ignore[arg-type]
+                calls: list[tuple[str, dict[str, Any]]] = []
+                with mock.patch("httpx.Client.send", new=self._http_send(calls)):
+                    if operation == "query":
+                        idx.embed_missing()
+                        calls.clear()
+                        target, method = idx, "_window_allowed"
+                    else:
+                        target, method = search_module, "clean_index_text"
+                    original = getattr(target, method)
+
+                    def reload(*args: Any, **kwargs: Any) -> Any:
+                        idx.update_config({"semantic": {key: remote, "egress_allowlist": []}})
+                        return original(*args, **kwargs)
+
+                    with mock.patch.object(target, method, side_effect=reload) as switch:
+                        if operation == "backfill":
+                            self.assertEqual(idx.embed_missing(), 1)
+                        elif operation == "query":
+                            self.assertTrue(self._search(idx, mode="semantic", auto_sync=False))
+                        else:
+                            self.assertTrue(
+                                self._search(idx, mode="lexical", rerank=True, auto_sync=False)
+                            )
+                        self.assertTrue(switch.called)
+                expected = 2 if operation == "rerank" else 1
+                self.assertEqual([url for url, _ in calls], [local["endpoint"]] * expected)
 
     def test_old_window_native_payloads_stay_out_of_both_model_inputs(self) -> None:
         embedded: list[str] = []

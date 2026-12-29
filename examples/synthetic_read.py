@@ -71,6 +71,7 @@ def _fake_embed(texts: Sequence[str]) -> list[list[float]]:
     return out
 
 
+@mock.patch.dict(os.environ, SIGHTGLASS_SOCKET="", SIGHTGLASS_PROFILE="")
 def main() -> None:
     decoded_img = decode_wechat_v2_image(
         _sample_v2_dat(_sample_png()), _SYNTHETIC_KEY, xor_key=0x88
@@ -196,20 +197,20 @@ def main() -> None:
             try:
                 os.symlink(steward_home.socket_path, cli_home / "query.sock")
                 s_out, s_err = io.StringIO(), io.StringIO()
-                assert (
-                    run_cli(["--home", str(cli_home), "sessions"], stdout=s_out, stderr=s_err) == 0
-                )
+                rc = run_cli(["--home", str(cli_home), "sessions"], stdout=s_out, stderr=s_err)
+                assert rc == 0, s_err.getvalue()
                 sessions = [
                     json.loads(line) for line in s_out.getvalue().splitlines() if line.strip()
                 ]
 
+                query = "房租"
                 q_out, q_err = io.StringIO(), io.StringIO()
                 rc = run_cli(
                     [
                         "--home",
                         str(cli_home),
                         "search",
-                        "房租",
+                        query,
                         "--days",
                         "0",
                         "--mode",
@@ -222,6 +223,10 @@ def main() -> None:
                 )
                 assert rc == 0, q_err.getvalue()
                 hits = [json.loads(line) for line in q_out.getvalue().splitlines() if line.strip()]
+                hit = hits[0]
+                focus = next(m for m in hit["messages"] if m["msg_id"] == hit["focus_msg_id"])
+                assert focus["msg_id"] == direct_msg.msg_id
+                assert focus["text"] == direct_msg.raw_content
             finally:
                 svc.stop()
 
@@ -232,7 +237,9 @@ def main() -> None:
                     "broker_mode": "keyless_query_sock",
                     "sessions": len(sessions),
                     "search_hits": len(hits),
-                    "retrieval_mode": hits[0]["retrieval_mode"],
+                    "retrieval_mode": hit["retrieval_mode"],
+                    "query": query,
+                    "match": {"sender": focus["sender"], "text": focus["text"]},
                     "decoded_image_mime": decoded_mime,
                 },
                 ensure_ascii=False,

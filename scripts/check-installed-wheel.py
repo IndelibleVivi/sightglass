@@ -233,6 +233,8 @@ def installed_probe(root: Path) -> None:
         or observed.get("sessions") != 2
         or observed.get("search_hits") != 1
         or observed.get("retrieval_mode") != "hybrid"
+        or observed.get("query") != "房租"
+        or observed.get("match") != {"sender": "友人甲", "text": "周末去聊合租和押金细节"}
         or observed.get("decoded_image_mime") != "image/png"
     ):
         raise RuntimeError(f"installed generated read smoke failed: {observed}")

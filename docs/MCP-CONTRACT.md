@@ -26,6 +26,8 @@ The three reading tools default to `compact=true`. For clients that expect the o
 | `wechat_read` | 20 messages in one chat page, or 3 on each side of `around` | 100 individual message rows, or 20 on each side of `around` |
 | `wechat_search` | 5 hits, up to 1 neighbor on each side | 30 hits, up to 3 neighbors on each side |
 
+Read `retrieval_mode` per hit. Only hits successfully scored by the reranker carry the `_reranked` suffix. [Tier 3 eligibility](SECURITY.md#semantic-requests) can leave some hits in their original positions. Preserve the returned order because the scores can come from different ranking stages.
+
 ### Following a hit
 
 1. Pick a search hit. Each compact hit contains `chat_id`, `chat`, `kind`, `focus_msg_id`, `retrieval_mode` and `messages`. The first hit carries `coverage`. Later hits omit matching coverage. The focus ID survives even if the search index can no longer resolve the messages. Full hits also include the window bounds, score, coverage and `read_around`.

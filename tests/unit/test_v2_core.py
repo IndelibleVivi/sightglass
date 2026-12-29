@@ -402,6 +402,53 @@ class ImageStageTests(unittest.TestCase):
 
 
 class KeylessBrokerTests(unittest.TestCase):
+    def test_steward_preserves_occupied_socket_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-bind-") as tmp:
+            home = V2Home(Path(tmp) / "st")
+            sentinel = Path(tmp) / "sentinel"
+            sentinel.write_text("keep")
+            link = Path(tmp) / "link"
+            link.symlink_to(sentinel)
+            active = Path(tmp) / "active.sock"
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(active))
+                listener.listen()
+                for path in (sentinel, link, active):
+                    with (
+                        self.subTest(path=path.name),
+                        mock.patch.dict(os.environ, SIGHTGLASS_SOCKET=str(path)),
+                    ):
+                        before = path.lstat()
+                        svc = StewardService(
+                            home, keys_override=KeyStore(db_keys={}), config_override={}
+                        )
+                        try:
+                            with self.assertRaises(V2Error) as err:
+                                svc.start()
+                            self.assertEqual(err.exception.code, "socket_path_in_use")
+                        finally:
+                            svc.stop()
+                        self.assertTrue(os.path.samestat(before, path.lstat()))
+            self.assertEqual(sentinel.read_text(), "keep")
+
+    def test_steward_recovers_stale_socket_and_preserves_replacement_on_stop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sg-stop-") as tmp:
+            home = V2Home(Path(tmp) / "st")
+            path = Path(tmp) / "query.sock"
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(path))
+            svc = StewardService(home, keys_override=KeyStore(db_keys={}), config_override={})
+            with mock.patch.dict(os.environ, SIGHTGLASS_SOCKET=str(path)):
+                svc.start()
+                try:
+                    self.assertTrue(path.is_socket())
+                    path.rename(path.with_suffix(".old"))
+                    path.write_text("keep")
+                finally:
+                    svc.stop()
+                svc.stop()
+                self.assertEqual(path.read_text(), "keep")
+
     def test_keyless_cli_returns_steward_unavailable_when_offline(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sg-u-") as tmp:
             home = Path(tmp) / "sandbox-home"

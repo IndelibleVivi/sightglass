@@ -4,20 +4,50 @@
 
 # Sightglass
 
-**一台 Mac 持有源权限，其余一切调用无密钥。**
+**在自己的 Mac 上读微信，让工具按需取上下文。**
 
-Sightglass v2 是运行在 macOS 本机的只读微信底座：常驻 Steward 发布 APFS 写时复制加密快照、把附件解入私有 SHA-256 CAS、维护对话簇混合检索索引，并通过仅限本机同 UID 的 `query.sock` 提供无密钥 JSONL 查询。本地 shell、沙盒任务运行器、tailnet SSH 节点与可选 5 工具 MCP 桥接均不接触密钥或原始微信库。
+Sightglass v2 是本机优先的 macOS 只读微信阅读工具。你可以一起搜索私聊和群聊，展开命中前后的消息，查看已保存到本机的附件。CLI 输出 JSONL。常驻的 Steward 管理数据库密钥，通过仅限当前用户的 Unix socket（`query.sock`）为本地 shell、沙盒任务、SSH 客户端和可选的五工具 MCP 桥接提供无密钥查询。
 
-<p align="center"><img src="docs/assets/architecture.svg" alt="Sightglass v2 本机架构" width="100%"></p>
+## 合成数据快速体验
+
+在 macOS 或 Linux 装好 Git 和 [uv](https://docs.astral.sh/uv/) 即可运行。示例在临时目录中完成，无需微信账号、Keychain 权限、SQLCipher 或模型服务。
+
+```bash
+git clone https://github.com/IndelibleVivi/sightglass.git
+cd sightglass
+uv run --locked --isolated python examples/synthetic_read.py
+```
+
+搜「房租」，会找到一条讨论「合租和押金」的消息。示例用固定的八维合成向量让命中结果可复现，还会解码一张生成的图片，并通过无密钥 socket 读取消息。
+
+```json
+{
+  "schema": "sightglass.v2.synthetic-smoke.v1",
+  "broker_mode": "keyless_query_sock",
+  "sessions": 2,
+  "search_hits": 1,
+  "retrieval_mode": "hybrid",
+  "query": "房租",
+  "match": {
+    "sender": "友人甲",
+    "text": "周末去聊合租和押金细节"
+  },
+  "decoded_image_mime": "image/png"
+}
+```
 
 ## 执行模式
+
+Steward 发布 APFS 写时复制加密快照，将解码后的附件存入私有 SHA-256 内容寻址存储，并维护本地检索索引。
+
+<p align="center"><img src="docs/assets/architecture.svg" alt="Sightglass v2 本机架构" width="100%"></p>
 
 | 模式 | 通道 | 密钥与数据库边界 |
 | --- | --- | --- |
 | Mode A（默认） | `sightglass` → `$SIGHTGLASS_HOME/query.sock` 或 `$SIGHTGLASS_SOCKET`（`0600`，同 UID） | 密钥与读取句柄仅在 Steward 进程内；调用方完全无密钥 |
 | Mode B（回退） | 本机 owner shell 在 `flock(LOCK_SH)` 下直读 `db_snapshot/` | 按需将目标分片懒解密至独占 `0700` 临时目录，退出或收到 `SIGTERM`/`SIGHUP` 时清理 |
 
-当 `query.sock` 离线且调用方无权读取 `keys.json`（如沙盒任务）时，CLI 直接返回 `{"error":"steward_unavailable",...}`（退出码 `2`），不猜不空返。Mode B 遇到未使用表中的 WCDB 重复溢出页导致 `sqlcipher_export` 失败时，会自动回退至先折叠 `-wal`、逐页校验 HMAC-SHA512 的 SQLCipher 4 AES-256-CBC 解密路径。
+当 `query.sock` 离线且调用方无权读取 `keys.json`（如沙盒任务）时，`sightglass` 以退出码 `2` 返回 `{"error":"steward_unavailable",...}`。遇到未使用表中的 WCDB 重复溢出页导致 `sqlcipher_export` 失败时，Mode B 会在一次性副本中折叠 `-wal`，并在 SQLCipher 4 解密过程中逐页校验 HMAC。
 
 ## 命令行参考
 
@@ -37,7 +67,7 @@ stdout 严格输出 UTF-8 JSONL（无命中时输出零行且退出码 `0`）；
 
 ### Agent 快速阅读
 
-用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息，`sightglass search "项目" --compact` 看前 5 个命中及其前后各 1 条消息。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中。只需一条消息或其中的完整引用时，传入这条消息本身的 `msg_id`，把 `--context` 设为 `0`。
+用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息，`sightglass search "项目" --compact` 看前 5 个命中及其前后各 1 条消息。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中。只需一条消息或其中的完整引用时，传入这条消息本身的 `msg_id`，加上 `--context 0`。
 
 每个精简结果的 `messages` 数组独立解读，省略的 `sender_id` 沿用上一条。短文本若省略了 `msg_id`，把它的 `time` 传给 `--around` 即可找回 ID。搜索命中可直接用 `focus_msg_id` 展开。
 
@@ -45,31 +75,24 @@ CLI 和 SSH 默认逐行输出完整记录。[MCP 桥接](docs/MCP-CONTRACT.md) 
 
 ## 对话簇混合检索与隐私档位
 
-按 20 分钟间隔切分、8–15 条消息（约 800 字）重叠 2 条的对话窗口建索引：词法通道使用中文 1/2/3-gram + ASCII FTS5，稠密通道将归一化 `float16` 向量经 Apple Silicon Accelerate（`vImage` + `cblas_sgemv`）全量扫描（附可移植回退），以 RRF 融合并支持可选交叉编码器重排。向量索引或重排器不可用时明确降级为 `lexical_only`。
+Sightglass 按对话窗口建索引。消息间隔超过 20 分钟就切开，单个窗口约 8–15 条消息或 800 个字符，相邻窗口重叠 2 条。检索时用倒数排名融合（RRF）合并 FTS5 词法命中和可选的本地 `float16` 向量结果。向量扫描在 Apple Silicon 上使用 Accelerate，也提供可移植实现。
+
+向量索引或编码器不可用时，`auto` 和 `hybrid` 会使用词法检索。显式指定 `semantic` 需要两者都可用。可选的重排步骤失败时，保留此前的排序。向量编码与重排分别配置隐私档位。
 
 | 档位 | 运行位置 | 网络外发 |
 | --- | --- | --- |
 | Tier 1（默认） | 本机 loopback（MLX / ONNX / `llama.cpp`） | 零外发 |
 | Tier 2 | 操作者自建局域网或 tailnet 私有 `/v1/embeddings` / `/v1/rerank` | 仅私网 |
-| Tier 3（显式 opt-in） | 外部托管 API | 仅限 `semantic.egress_allowlist` 精确列出的会话 |
+| Tier 3（显式 opt-in） | 外部托管 API | 仅发送 `semantic.egress_allowlist` 精确列出的会话窗口。有合规候选时才发送查询。 |
 
 ## 薄适配器
 
 - `sightglass-ssh-readonly --profile <name>` 供 SSH `authorized_keys` `ForceCommand` 使用，不启动 shell，强制绑定非 owner 最小权限 profile，拦截 `steward`/`index`/`--home`/`--profile`/`--stage-dir`，并将 `resource --view` 限制为 `meta` 或 `text`。
 - `sightglass-mcp` 是不足 200 行的无状态 stdio 桥接，仅暴露 `wechat_status`、`wechat_sessions`、`wechat_read`、`wechat_search`、`wechat_resource` 五个只读工具。
 
-## 合成数据快速体验
-
-```bash
-git clone https://github.com/IndelibleVivi/sightglass.git
-cd sightglass
-uv sync --frozen --extra dev
-uv run python examples/synthetic_read.py
-```
-
-示例无需微信、Keychain 或 `sqlcipher3`，在临时目录解码合成 V2 `.dat` PNG、构建含 8 维 `float16` 向量的对话簇索引，并通过无密钥 `query.sock` 输出 `sightglass.v2.synthetic-smoke.v1`。
-
 ## macOS 本机接入
+
+读取自己的账号需要获准访问微信目录，并自行提供数据库密钥。可选的语音助手面向运行 macOS 26 的 Apple Silicon 设备。
 
 ```bash
 brew install sqlcipher poppler

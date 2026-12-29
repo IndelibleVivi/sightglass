@@ -1,7 +1,7 @@
 # Sightglass v2 — 本机快照、朴素 CLI 与对话簇混合检索规格
 
 **日期：2026-12-26**
-**状态：已实施（`V2-M0`–`V2-M4` 已在 `spec/v2-local-first` 分支落地并完成 v0.4 退役；真机普通模型阅读验收待另行记录）**
+**状态：`main` 采用 v2（`2.0.0.dev0`），`V2-M0`–`V2-M4` 已实施。真机普通模型阅读验收单独记录。**
 **前代基线：`0.1.0.dev1`（v0.4 代码与双机同步方案已于 `V2-M4` 退役；历史见 Git 提交记录）**
 
 本文档定义 Sightglass v2 的目标架构、命令行契约、密钥与版本边界、本地检索方案和实施切片。文中出现的会话名与联系人（如“友人甲”“示例乙”“读书群”）均为合成占位。软件与功能性代码沿用 `AGPL-3.0-only` 许可，独立文档与图示沿用 `CC BY-NC-SA 4.0`（见 [LICENSING.md](../LICENSING.md)）；复用任何 WGO 机制或代码时，必须保留 [NOTICE.md](../NOTICE.md) 与 [WGO-REUSE-MAP.md](WGO-REUSE-MAP.md) 的溯源边界。规格本身不授予真实账号访问、密钥读取、部署或外部数据发送权限。
@@ -10,7 +10,7 @@
 
 ## 0. 一句话定义与代际取舍
 
-Sightglass v2 是运行在 macOS 本机的只读微信底层底座、支持无密钥调用的朴素 CLI、附件解析器与本地对话簇混合检索引擎，整体代码体量控制在约 2,500–3,500 行（替代 v0.4 膨胀至数万行的跨机同步架构）。
+Sightglass v2 在一台 Mac 上完成微信只读快照、附件解析与对话簇混合检索，通过无密钥 CLI 提供上下文。最初设计估计约 2,500–3,500 行。实现规模超过了这一估算。精简的架构约束是由一台 Mac 持有源数据和索引，CLI、SSH 与 MCP 共用同一条查询路径，适配器保持无状态。
 
 核心判断只有一条：当主要阅读方能够直接在本机执行命令、或在受控隔离环境中调用本机 CLI、或通过 tailnet SSH 访问这台 Mac 时，没有必要在远端 VPS 再维护一份 `window.db` 副本、有序 spool、签名游标与逐条云端向量索引。真正需要长期稳固的，是把 macOS 容器权限、APFS 只读快照、密钥隔离、消息身份归属、附件 CAS 与高召回检索做干净。
 
@@ -34,7 +34,7 @@ Sightglass v2 承担 macOS 上唯一的微信只读源、加密快照与本地�
 
 ```mermaid
 flowchart LR
-    WC["WeChat Container\n(read-only, TCC protected)"] --> ST["Sightglass Steward\n(sightglass-app · resident)"]
+    WC["WeChat Container\n(read-only, TCC protected)"] --> ST["Sightglass Steward\n(sightglass steward)"]
     ST --> SNAP["APFS CoW Snapshot\n~/.sightglass/db_snapshot/"]
     ST --> CAS["SHA-256 CAS\n~/.sightglass/cas/"]
     ST --> IDX["Local Window Index\n~/.sightglass/index/"]
@@ -47,9 +47,9 @@ flowchart LR
     CLI --> MCP["Optional Thin MCP\n(5 stateless tools)"]
 ```
 
-### 1.1 Sightglass Steward（`sightglass-app`）
+### 1.1 Sightglass Steward（`sightglass steward`）
 
-Steward 是运行在当前用户 GUI 会话中的单一签名长驻进程（菜单栏 App 或等价常驻助手），独自持有三类敏感边界：对 `~/Library/Containers/com.tencent.xinWeChat` 的 macOS App Data 访问授权、私有密钥缓存 `keys.json`（`0600`）与 `image_aes_key`。
+Steward 可通过 [LaunchAgent](OPERATIONS.md) 常驻当前用户的 GUI 会话。它负责访问获准读取的微信目录，管理私有密钥缓存 `keys.json`（`0600`）与 `image_aes_key`。可选的 `SightglassSourceAccess.app` 负责源目录书签授权。
 
 APFS 写时复制加密快照发布在 `~/.sightglass/db_snapshot/`：Steward 按默认 300 秒周期（最低可调至 30 秒，并接受按需 `--refresh` 触发）检查 `contact/contact.db`、`session/session.db`、`message/(biz_)?message_*.db`（含 `message_fts.db`）及其 `-wal` 伴生文件的 `(inode, mtime_ns, size)`。有变化时，它在独立子进程内以 `ulimit -f 0` 运行 `/bin/cp -c`，逐一校验非空文件的 `ATTR_CMNEXT_CLONEID` 与源文件一致（避免静默退化为全量字节拷贝），显式拒绝明文 SQLite 源，最后在 `flock` 保护下通过 `renamex_np(RENAME_SWAP)` 与私有 manifest `.sightglass-snapshot.json` 一并原子发布。整个快照过程对微信库零写入、零 checkpoint 干扰，也不在同卷上制造双份数据块占用。
 
@@ -130,9 +130,10 @@ v2 默认以**对话窗口（dialogue window）**为最小语义检索单元：�
 
 ### 4.2 词法、稠密向量与重排链路
 
-- **词法通道**：对窗口文本与可用 `message_fts_v4_*_content` 构建/查询中文 1/2/3-gram 与英文/数字/标识符 token。`--mode lexical` 支持严格子串 `AND`；`hybrid` 与 `auto` 的候选阶段采用放宽后的 BM25 / n-gram `OR` 召回（取 top 80–120 窗口），防止 agent 传入三四个关键词时因一个同义词未命中而整批归零。
-- **稠密通道**：本地索引存于 `~/.sightglass/index/semantic.sqlite` 与定长 `float16` 向量文件。以 25,000 个窗口、1024 维计算，原始向量体量约 50 MiB；在 Apple Silicon 上直接通过 SIMD / NumPy 做全量余弦扫描耗时低于 15 ms，无需常驻云端向量数据库或跨机同步队列。
-- **融合与重排**：用 Reciprocal Rank Fusion（RRF）合并词法与稠密候选。显式传入 `--rerank`（或 `auto` 且本地/获准 reranker 可用）时，以 `bge-reranker-v2-m3` 同级交叉编码器对 top-N `(query, window_text)` 对精排。语义索引未启用、正在构建或 reranker 不可用时，明确降级为 `lexical_only`，并在结果元数据中报告真实 `retrieval_mode` 与 `coverage`。
+- **词法通道**：对窗口文本建立独立的 FTS5 索引，使用中文 1/2/3-gram 与英文、数字和标识符 token。`--mode lexical` 要求每个空格分隔的查询词都在窗口内出现。`hybrid` 与 `auto` 用 n-gram `OR` 扩大召回范围，按 BM25 取最多 100 个候选。
+- **稠密通道**：本地索引存于 `~/.sightglass/index/semantic.sqlite` 与 `vectors.f16`。25,000 个 1024 维 `float16` 向量约占 49 MiB。Apple Silicon 通过 Accelerate 做余弦扫描，其他平台可用纯 Python 实现。
+- **融合与降级**：`auto` 与 `hybrid` 用倒数排名融合（RRF）合并词法与稠密候选。缺少向量索引或编码器、当前范围没有获准向量或编码请求失败时，采用词法排序（`lexical_only`）。显式 `semantic` 缺少索引或编码器时报 `semantic_unavailable`，范围内无合规向量时返回空结果。
+- **重排**：显式传入 `--rerank`，或在 `auto` 下启用 `semantic.rerank_default` 并配置重排器，对前 `top_n` 项中合规的窗口重排。失败时保留原排序。每个命中的 `retrieval_mode` 单独反映是否成功参与重排。
 
 ### 4.3 隐私分级（三档可选）
 
@@ -140,7 +141,9 @@ v2 默认以**对话窗口（dialogue window）**为最小语义检索单元：�
 | --- | --- | --- | --- |
 | Tier 1 · 本机推理（默认推荐） | 本机 Apple Silicon（MLX / ONNX / 本地 `llama.cpp`，如 `bge-m3`、`Qwen3-Embedding-0.6B`、`bge-reranker-v2-m3`） | 零外发 | 全部已开启检索的私聊与群聊 |
 | Tier 2 · 自建私有端点 | 算力归操作者所有的 OpenAI 兼容 `/v1/embeddings` 或 `/v1/rerank`（loopback 或 tailnet 隧道） | 仅限私有内网 | 明确配置后的会话 |
-| Tier 3 · 外部托管 API（严格 opt-in） | 第三方托管模型（如 Workers AI 或其他 API） | 仅白名单文本与 query | 仅限显式写入 `semantic_egress_allowlist` 的精确会话列表，默认关闭 |
+| Tier 3 · 外部托管 API（严格 opt-in） | 第三方托管模型 | 仅白名单文本与有合规候选的 query | 仅限显式写入 `semantic.egress_allowlist` 的精确会话列表，默认关闭 |
+
+`semantic.embed.tier` 与 `semantic.rerank.tier` 独立生效。Tier 3 按原生 username 或稳定 `chat_id` 精确匹配。查询向量请求需要在当前 profile、会话范围和时间范围内至少有一个获准向量。重排请求只包含前 `top_n` 中获准的窗口，并只在这些窗口原有的位置之间交换顺序。对应步骤缺少合规候选时，连查询本身也留在本地。
 
 ---
 
@@ -165,4 +168,4 @@ v2 施工按五个可独立验证的切片推进，每片均须以合成加密 S
 | `V2-M3` | 对话簇切片器、本地词法 1/2/3-gram + `float16` 向量索引、RRF 融合、`bge-reranker-v2-m3` 同级重排、`sightglass search`（默认 `--scope all`） | 合成语料上验证同义口语召回、私聊不漏搜、未命中不伪造存在、缺索引时显式降级 `lexical_only` |
 | `V2-M4` | `sightglass-ssh-readonly` `ForceCommand` 包装、可选 `<200` 行无状态 `sightglass-mcp`、退役 v0.4 `window.db`/`EdgeSpool`/Vectorize 路径、中英 README 与封面/架构图重制 | 普通模型完成端到端真实阅读验收；`uv build` 与 wheel 检查通过；SVG 视觉目检零穿线 |
 
-在 `V2-M0`–`V2-M4` 落地并完成切换前，当前分支上已存在的 `0.1.0.dev1` 代码与 `docs/SPEC.md`（v0.4）仍保留为对照基线，不在此设计提交中提前删除。
+v0.4 的双机同步实现和旧规格已于 `V2-M4` 退役。前代基线可查 Git 提交 `4534371`。各切片的实现和验收状态见[实施计划](IMPLEMENTATION-PLAN.md)与[当前状态](current-state.md)。

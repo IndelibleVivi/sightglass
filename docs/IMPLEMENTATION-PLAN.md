@@ -2,7 +2,7 @@
 
 Authority: [SPEC-V2.md](SPEC-V2.md) (2026-12-26). The retired v0.4 `SG-001`–`SG-062` dual-host ledger (`Mac Edge + Linux Core`, `window.db` v10, `EdgeSpool`, Cloudflare Vectorize sync) is preserved only in Git history prior to `V2-M4`.
 
-## Milestone status (`spec/v2-local-first`)
+## Milestone status (`main`)
 
 | Tranche | Scope | Verification evidence | Status |
 | --- | --- | --- | --- |

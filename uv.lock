@@ -849,6 +849,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
+    { name = "zstandard" },
 ]
 
 [package.optional-dependencies]
@@ -861,7 +862,6 @@ macos-wechat = [
     { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin'" },
     { name = "pyobjc-framework-security", marker = "sys_platform == 'darwin'" },
     { name = "sqlcipher3", marker = "sys_platform == 'darwin'" },
-    { name = "zstandard" },
 ]
 voice = [
     { name = "silk-python", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -879,7 +879,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12,<1" },
     { name = "silk-python", marker = "(sys_platform == 'darwin' and extra == 'voice') or (sys_platform == 'linux' and extra == 'voice')", specifier = ">=0.2.8,<0.3" },
     { name = "sqlcipher3", marker = "sys_platform == 'darwin' and extra == 'macos-wechat'", specifier = "==0.6.2" },
-    { name = "zstandard", marker = "extra == 'macos-wechat'", specifier = ">=0.22,<1" },
+    { name = "zstandard", specifier = ">=0.22,<1" },
 ]
 provides-extras = ["dev", "macos-wechat", "voice"]
 

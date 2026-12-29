@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import fcntl
 import json
 import os
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -334,6 +336,7 @@ class StewardService:
         self._stop_event = threading.Event()
         self._steward_lock_fd: int | None = None
         self._server_sock: socket.socket | None = None
+        self._bound_socket: tuple[Path, os.stat_result] | None = None
         self._source_lease: SourceAccessLease | None = None
         self._threads: list[threading.Thread] = []
 
@@ -357,14 +360,29 @@ class StewardService:
 
     def _bind_socket(self) -> socket.socket:
         sock_path = self.home.socket_path
-        if sock_path.exists() or sock_path.is_symlink():
+        try:
+            existing = sock_path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            # A socket override can be shared by homes with different Steward locks.
+            occupied = V2Error("socket_path_in_use", "query socket path is already in use")
+            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid():
+                raise occupied
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.25)
+                if probe.connect_ex(str(sock_path)) != errno.ECONNREFUSED:
+                    raise occupied
+            if not os.path.samestat(existing, sock_path.lstat()):
+                raise occupied
             sock_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server_sock = srv
         srv.bind(str(sock_path))
+        self._bound_socket = (sock_path.absolute(), sock_path.lstat())
         os.chmod(sock_path, 0o600)
         srv.listen(32)
         srv.settimeout(0.25)
-        self._server_sock = srv
         return srv
 
     def _maybe_reload_config(self) -> None:
@@ -567,10 +585,13 @@ class StewardService:
                 srv.close()
             except OSError:
                 pass
-        sock_path = self.home.socket_path
-        if sock_path.exists():
+        bound, self._bound_socket = self._bound_socket, None
+        if bound is not None:
+            sock_path, original = bound
             try:
-                sock_path.unlink()
+                current = sock_path.lstat()
+                if stat.S_ISSOCK(current.st_mode) and os.path.samestat(original, current):
+                    sock_path.unlink()
             except OSError:
                 pass
         for t in self._threads:

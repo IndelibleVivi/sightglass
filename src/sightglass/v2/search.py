@@ -51,6 +51,41 @@ EmbedFn = Callable[[Sequence[str]], list[list[float]]]
 RerankFn = Callable[[str, Sequence[str]], list[float]]
 
 
+@dataclass(frozen=True)
+class _SemanticPolicy:
+    """Keep endpoint selection and egress permissions together across config reloads."""
+
+    embed: dict[str, Any] | None
+    rerank: dict[str, Any]
+    rerank_default: bool
+    egress_allowlist: frozenset[str]
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> _SemanticPolicy:
+        semantic = config.get("semantic")
+        if not isinstance(semantic, dict):
+            semantic = {}
+        embed = semantic.get("embed")
+        rerank = semantic.get("rerank")
+        chats = semantic.get("egress_allowlist")
+        if not isinstance(chats, list):
+            chats = []
+        return cls(
+            embed=dict(embed) if isinstance(embed, dict) else None,
+            rerank=dict(rerank) if isinstance(rerank, dict) else {},
+            rerank_default=bool(semantic.get("rerank_default")),
+            egress_allowlist=frozenset(item for item in chats if isinstance(item, str) and item),
+        )
+
+    def permits(self, endpoint: dict[str, Any] | None, row: sqlite3.Row) -> bool:
+        tier = str((endpoint or {}).get("tier") or "tier1")
+        if tier in {"tier1", "tier2"}:
+            return True
+        return tier == "tier3" and (
+            row["chat_username"] in self.egress_allowlist or row["chat_id"] in self.egress_allowlist
+        )
+
+
 class _VImageBuffer(ctypes.Structure):
     _fields_ = [
         ("data", ctypes.c_void_p),
@@ -346,6 +381,12 @@ def slice_conversation_windows(
     return windows
 
 
+def _semantic_client(tier: str, timeout: float) -> httpx.Client:
+    # A direct transport bypasses environment proxies while retaining custom CA settings.
+    transport = None if tier == "tier3" else httpx.HTTPTransport()
+    return httpx.Client(timeout=timeout, transport=transport)
+
+
 def _http_embed(
     cfg: dict[str, Any], texts: Sequence[str], *, is_query: bool = False
 ) -> list[list[float]]:
@@ -364,7 +405,7 @@ def _http_embed(
     )
     vectors: list[list[float]] = []
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with _semantic_client(tier, timeout) as client:
             for i in range(0, len(texts), batch_size):
                 batch = [t[:max_chars] if max_chars > 0 else t for t in texts[i : i + batch_size]]
                 payload: dict[str, Any] = {"input": batch}
@@ -402,7 +443,7 @@ def _http_rerank(cfg: dict[str, Any], query: str, documents: Sequence[str]) -> l
     timeout = float(cfg.get("timeout_seconds", 30.0))
     scores = [float("-inf")] * len(documents)
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with _semantic_client(tier, timeout) as client:
             for i in range(0, len(documents), batch_size):
                 chunk = [
                     d[:max_chars] if max_chars > 0 else d for d in documents[i : i + batch_size]
@@ -442,10 +483,7 @@ class V2SearchIndex:
         ephemeral: bool = False,
     ) -> None:
         self.home = home
-        self.config = dict(config or {})
-        self.semantic_cfg: dict[str, Any] = (
-            dict(self.config["semantic"]) if isinstance(self.config.get("semantic"), dict) else {}
-        )
+        self.update_config(config or {})
         self.embed_fn = embed_fn
         self.rerank_fn = rerank_fn
         self._sync_lock = threading.Lock()
@@ -462,9 +500,7 @@ class V2SearchIndex:
 
     def update_config(self, config: dict[str, Any]) -> None:
         self.config = dict(config)
-        self.semantic_cfg = (
-            dict(self.config["semantic"]) if isinstance(self.config.get("semantic"), dict) else {}
-        )
+        self._policy = _SemanticPolicy.from_config(config)
 
     def close(self) -> None:
         if self._ephemeral_dir is not None:
@@ -517,66 +553,39 @@ class V2SearchIndex:
                 pass
         return conn
 
-    def _embed_tier(self) -> str:
-        embed_cfg = self.semantic_cfg.get("embed")
-        if isinstance(embed_cfg, dict) and isinstance(embed_cfg.get("tier"), str):
-            return str(embed_cfg["tier"])
-        return "tier1"
+    def _has_encoder(self, policy: _SemanticPolicy) -> bool:
+        return self.embed_fn is not None or bool(policy.embed and policy.embed.get("endpoint"))
 
-    def _egress_allowlist(self) -> frozenset[str]:
-        raw = self.semantic_cfg.get("egress_allowlist")
-        if not isinstance(raw, list):
-            return frozenset()
-        return frozenset(str(x) for x in raw if x)
-
-    def _chat_embed_allowed(self, chat_username: str, chat_id: str) -> bool:
-        tier = self._embed_tier()
-        if tier in {"tier1", "tier2"}:
-            return True
-        allow = self._egress_allowlist()
-        return chat_username in allow or chat_id in allow
-
-    def _has_encoder(self) -> bool:
-        if self.embed_fn is not None:
-            return True
-        embed_cfg = self.semantic_cfg.get("embed")
-        return isinstance(embed_cfg, dict) and bool(embed_cfg.get("endpoint"))
-
-    def _has_reranker(self) -> bool:
-        if self.rerank_fn is not None:
-            return True
-        rerank_cfg = self.semantic_cfg.get("rerank")
-        return isinstance(rerank_cfg, dict) and bool(rerank_cfg.get("endpoint"))
-
-    def _encode_texts(self, texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]:
+    def _encode_texts(
+        self, policy: _SemanticPolicy, texts: Sequence[str], *, is_query: bool = False
+    ) -> list[list[float]]:
         if not texts:
             return []
-        embed_cfg = self.semantic_cfg.get("embed")
+        embed_cfg = policy.embed
         prefix = ""
-        if is_query and isinstance(embed_cfg, dict) and embed_cfg.get("query_instruction"):
+        if is_query and embed_cfg and embed_cfg.get("query_instruction"):
             prefix = f"Instruct: {embed_cfg['query_instruction']}\nQuery: "
         inputs = [f"{prefix}{t}" if prefix else t for t in texts]
         if self.embed_fn is not None:
             return self.embed_fn(inputs)
-        if not isinstance(embed_cfg, dict) or not embed_cfg.get("endpoint"):
+        if not embed_cfg or not embed_cfg.get("endpoint"):
             raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
         return _http_embed(embed_cfg, inputs, is_query=is_query)
 
-    def _rerank_texts(self, query: str, docs: Sequence[str]) -> list[float]:
+    def _rerank_texts(
+        self, policy: _SemanticPolicy, query: str, docs: Sequence[str]
+    ) -> list[float]:
         if self.rerank_fn is not None:
             return self.rerank_fn(query, docs)
-        rerank_cfg = self.semantic_cfg.get("rerank")
-        if not isinstance(rerank_cfg, dict) or not rerank_cfg.get("endpoint"):
+        if not policy.rerank.get("endpoint"):
             raise V2Error("reranker_unavailable", "no reranker endpoint configured")
-        return _http_rerank(rerank_cfg, query, docs)
+        return _http_rerank(policy.rerank, query, docs)
 
-    def _recipe_id(self) -> str:
-        embed_cfg = self.semantic_cfg.get("embed")
-        if self.embed_fn is not None and not isinstance(embed_cfg, dict):
-            return "injected:v1"
-        if isinstance(embed_cfg, dict):
-            return f"{embed_cfg.get('tier', 'tier1')}:{embed_cfg.get('model', 'custom')}"
-        return "none"
+    def _recipe_id(self, policy: _SemanticPolicy) -> str:
+        embed_cfg = policy.embed
+        if embed_cfg is None:
+            return "injected:v1" if self.embed_fn is not None else "none"
+        return f"{embed_cfg.get('tier', 'tier1')}:{embed_cfg.get('model', 'custom')}"
 
     def _index_meta(self, conn: sqlite3.Connection) -> dict[str, str]:
         return {
@@ -595,7 +604,7 @@ class V2SearchIndex:
         rebuild: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        if embed and not self._has_encoder():
+        if embed and not self._has_encoder(self._policy):
             raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
         entries, warnings = engine.catalog_entries(CallerProfile.owner_default())
         gen = engine.snapshot_generation_id()
@@ -835,10 +844,11 @@ class V2SearchIndex:
 
         Avoids holding SQLite locks during HTTP encoding calls.
         """
-        if not self._has_encoder():
-            raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
         with self._embed_lock:
-            recipe = self._recipe_id()
+            policy = self._policy
+            if not self._has_encoder(policy):
+                raise V2Error("semantic_unavailable", "no semantic embedding endpoint configured")
+            recipe = self._recipe_id(policy)
             with self._sync_lock:
                 conn = self._connect()
                 try:
@@ -871,21 +881,20 @@ class V2SearchIndex:
                 (int(row["window_row"]), str(row["rendered_text"]))
                 for row in pending
                 if (not chats or str(row["chat_username"]) in chats or str(row["chat_id"]) in chats)
-                and self._chat_embed_allowed(str(row["chat_username"]), str(row["chat_id"]))
+                and policy.permits(policy.embed, row)
             ]
             if max_windows is not None and max_windows > 0:
                 eligible = eligible[: int(max_windows)]
             if not eligible:
                 return 0
 
-            embed_cfg = self.semantic_cfg.get("embed")
-            step = (
-                max(1, int(embed_cfg.get("batch_size", 16))) if isinstance(embed_cfg, dict) else 16
-            )
+            step = max(1, int((policy.embed or {}).get("batch_size", 16)))
             total_embedded = 0
             for offset in range(0, len(eligible), step):
+                if self._policy is not policy:
+                    break
                 chunk = eligible[offset : offset + step]
-                vectors = self._encode_texts([clean_index_text(text) for _, text in chunk])
+                vectors = self._encode_texts(policy, [clean_index_text(text) for _, text in chunk])
                 if len(vectors) != len(chunk):
                     raise V2Error("semantic_unavailable", "embedding count mismatch")
                 vec_dim = len(vectors[0])
@@ -1121,38 +1130,43 @@ class V2SearchIndex:
         query: str,
         profile: CallerProfile,
         *,
+        policy: _SemanticPolicy,
         scope: str,
         chats: set[str] | None,
         after_ts: int | None,
         before_ts: int | None,
-    ) -> list[tuple[int, float]]:
+    ) -> list[tuple[int, float]] | None:
+        """Return None when no vector can be queried, or a list of scored matches."""
         meta = self._index_meta(conn)
         dim = int(meta["embed_dim"]) if meta.get("embed_dim") else 0
         if dim <= 0 or not self.vec_path.is_file():
-            return []
+            return None
         raw_mat = self.vec_path.read_bytes()
         slot_count = len(raw_mat) // (dim * 2)
         if slot_count <= 0:
-            return []
-        q_vec = self._encode_texts([query], is_query=True)[0]
-        scores = cosine_scores_f16(raw_mat, slot_count, dim, q_vec)
-        rows = conn.execute("SELECT * FROM windows WHERE vec_slot >= 0").fetchall()
-        scored: list[tuple[int, float]] = []
+            return None
+        rows = conn.execute(
+            "SELECT window_row, vec_slot, chat_username, chat_id, chat_kind, start_ts, end_ts "
+            "FROM windows WHERE vec_slot >= 0 AND vec_slot < ?",
+            (slot_count,),
+        )
+        eligible: list[tuple[int, int]] = []
         for row in rows:
-            slot = int(row["vec_slot"])
-            if slot < 0 or slot >= slot_count:
-                continue
             if not self._window_allowed(
                 row, profile, scope=scope, chats=chats, after_ts=after_ts, before_ts=before_ts
             ):
                 continue
-            if self._embed_tier() == "tier3" and not self._chat_embed_allowed(
-                str(row["chat_username"]), str(row["chat_id"])
-            ):
-                continue
+            if policy.permits(policy.embed, row):
+                eligible.append((int(row["window_row"]), int(row["vec_slot"])))
+        if not eligible:
+            return None
+        q_vec = self._encode_texts(policy, [query], is_query=True)[0]
+        scores = cosine_scores_f16(raw_mat, slot_count, dim, q_vec)
+        scored: list[tuple[int, float]] = []
+        for window_row, slot in eligible:
             sim = scores[slot]
             if sim >= DENSE_MIN_COSINE:
-                scored.append((int(row["window_row"]), sim))
+                scored.append((window_row, sim))
         scored.sort(key=lambda item: item[1], reverse=True)
         return scored[:DENSE_CANDIDATE_LIMIT]
 
@@ -1212,6 +1226,7 @@ class V2SearchIndex:
             sync_info = self.sync_windows(engine, after_ts=after_ts, chats=chat_filter)
             warnings.extend(sync_info.get("warnings") or [])
 
+        policy = self._policy
         conn = self._connect()
         try:
             total_windows = int(conn.execute("SELECT COUNT(*) FROM windows").fetchone()[0])
@@ -1233,24 +1248,26 @@ class V2SearchIndex:
                     before_ts=before_ts,
                     strict_and=True,
                 )
-                retrieval_mode = "lexical_only"
+                base_retrieval_mode = "lexical_only"
             elif mode == "semantic":
-                if dense_windows <= 0 or not self._has_encoder():
+                if dense_windows <= 0 or not self._has_encoder(policy):
                     raise V2Error(
                         "semantic_unavailable",
                         "semantic search requires a dense vector index and configured encoder",
                     )
-                dense_hits = self._dense_candidates(
+                dense_result = self._dense_candidates(
                     conn,
                     q_text,
                     profile,
+                    policy=policy,
                     scope=scope,
                     chats=chat_filter,
                     after_ts=after_ts,
                     before_ts=before_ts,
                 )
+                dense_hits = dense_result or []
                 dense_active = True
-                retrieval_mode = "semantic"
+                base_retrieval_mode = "semantic"
             else:
                 lex_hits = self._lexical_candidates(
                     conn,
@@ -1262,18 +1279,21 @@ class V2SearchIndex:
                     before_ts=before_ts,
                     strict_and=False,
                 )
-                if dense_windows > 0 and self._has_encoder():
+                if dense_windows > 0 and self._has_encoder(policy):
                     try:
-                        dense_hits = self._dense_candidates(
+                        dense_result = self._dense_candidates(
                             conn,
                             q_text,
                             profile,
+                            policy=policy,
                             scope=scope,
                             chats=chat_filter,
                             after_ts=after_ts,
                             before_ts=before_ts,
                         )
-                        dense_active = True
+                        if dense_result is not None:
+                            dense_hits = dense_result
+                            dense_active = True
                     except V2Error as exc:
                         warnings.append(
                             {
@@ -1290,7 +1310,7 @@ class V2SearchIndex:
                             "retrieval_mode": "lexical_only",
                         }
                     )
-                retrieval_mode = "hybrid" if dense_active else "lexical_only"
+                base_retrieval_mode = "hybrid" if dense_active else "lexical_only"
 
             fused: dict[int, float] = {}
             if dense_active and lex_hits:
@@ -1304,12 +1324,8 @@ class V2SearchIndex:
             else:
                 ordered = list(lex_hits)
 
-            rerank_cfg = self.semantic_cfg.get("rerank")
-            rerank_top_n = (
-                max(1, min(RERANK_TOP_N, int(rerank_cfg.get("top_n", RERANK_TOP_N))))
-                if isinstance(rerank_cfg, dict)
-                else RERANK_TOP_N
-            )
+            top_n = int(policy.rerank.get("top_n", RERANK_TOP_N))
+            rerank_top_n = max(1, min(RERANK_TOP_N, top_n))
             row_map: dict[int, sqlite3.Row] = {}
             if ordered:
                 top_ids = [win_row for win_row, _ in ordered[: max(bounded_limit, rerank_top_n)]]
@@ -1321,34 +1337,41 @@ class V2SearchIndex:
 
             should_rerank = rerank or (
                 mode == "auto"
-                and bool(self.semantic_cfg.get("rerank_default"))
-                and self._has_reranker()
+                and policy.rerank_default
+                and (self.rerank_fn is not None or policy.rerank.get("endpoint"))
             )
+            reranked_rows: set[int] = set()
+            reranked_mode = "hybrid_reranked" if dense_active else "lexical_reranked"
             if should_rerank and ordered:
-                rerank_slice = ordered[:rerank_top_n]
-                docs = [
-                    clean_index_text(str(row_map[wr]["rendered_text"]))
-                    for wr, _ in rerank_slice
-                    if wr in row_map
+                # Only eligible positions may trade places. Local-only scores stay intact.
+                positions = [
+                    pos
+                    for pos, (row_id, _) in enumerate(ordered[:rerank_top_n])
+                    if row_id in row_map and policy.permits(policy.rerank, row_map[row_id])
                 ]
-                valid_wrs = [wr for wr, _ in rerank_slice if wr in row_map]
-                try:
-                    rr_scores = self._rerank_texts(q_text, docs)
-                    reranked = sorted(
-                        zip(valid_wrs, rr_scores, strict=True),
-                        key=lambda item: item[1],
-                        reverse=True,
-                    )
-                    ordered = reranked + ordered[rerank_top_n:]
-                    retrieval_mode = "hybrid_reranked" if dense_active else "lexical_reranked"
-                except (V2Error, httpx.HTTPError, ValueError) as exc:
-                    if rerank:
-                        warnings.append(
-                            {
-                                "warning": "reranker_unavailable",
-                                "message": f"reranker failed ({exc}); keeping pre-rerank ranking",
-                            }
+                if positions:
+                    row_ids = [ordered[pos][0] for pos in positions]
+                    docs = [clean_index_text(str(row_map[r]["rendered_text"])) for r in row_ids]
+                    try:
+                        scores = self._rerank_texts(policy, q_text, docs)
+                        ranked = sorted(
+                            zip(row_ids, scores, strict=True),
+                            key=lambda item: item[1],
+                            reverse=True,
                         )
+                        for pos, hit in zip(positions, ranked, strict=True):
+                            ordered[pos] = hit
+                        reranked_rows = set(row_ids)
+                    except (V2Error, httpx.HTTPError, ValueError) as exc:
+                        if rerank:
+                            warnings.append(
+                                {
+                                    "warning": "reranker_unavailable",
+                                    "message": (
+                                        f"reranker failed ({exc}); keeping pre-rerank ranking"
+                                    ),
+                                }
+                            )
 
             coverage = {
                 "scope": scope,
@@ -1400,7 +1423,9 @@ class V2SearchIndex:
                         "window_start": format_timestamp(int(row["start_ts"]), engine.timezone),
                         "window_end": format_timestamp(int(row["end_ts"]), engine.timezone),
                         "score": round(float(score), 4),
-                        "retrieval_mode": retrieval_mode,
+                        "retrieval_mode": (
+                            reranked_mode if win_row in reranked_rows else base_retrieval_mode
+                        ),
                         "coverage": coverage,
                         "messages": hydrated,
                         "read_around": {

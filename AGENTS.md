@@ -2,7 +2,7 @@
 
 ## Authority, Remote & Licensing
 
-- **Specifications & status:** `docs/SPEC-V2.md` (2026-12-26) is the active Sightglass v2 (`2.0.0.dev0`) specification (`V2-M0`–`V2-M4` implemented on `spec/v2-local-first`; v0.4 retired). `docs/IMPLEMENTATION-PLAN.md` owns milestone status; `docs/current-state.md` owns public source/verification status. Subsystem contracts live in `docs/ARCHITECTURE.md`, `docs/SOURCE-ADAPTER.md`, `docs/SOURCE-ACCESS.md`, `docs/MCP-CONTRACT.md`, `docs/SECURITY.md`, and `docs/OPERATIONS.md`.
+- **Specifications & status:** `main` follows the v2 specification in `docs/SPEC-V2.md`. `docs/IMPLEMENTATION-PLAN.md` owns milestone status and `docs/current-state.md` owns public source/verification status. Subsystem contracts live in `docs/ARCHITECTURE.md`, `docs/SOURCE-ADAPTER.md`, `docs/SOURCE-ACCESS.md`, `docs/MCP-CONTRACT.md`, `docs/SECURITY.md`, and `docs/OPERATIONS.md`.
 - **Canonical public history:** `IndelibleVivi/sightglass` is the sole editing and push destination; never resume pushes to former private history or import former private ancestry.
 - **Licensing (`LICENSING.md`):** Software/functional material is `AGPL-3.0-only`; independent documentation/diagrams/content are `CC BY-NC-SA 4.0`. Preserve `LICENSE`, `LICENSE-DOCUMENTATION.md`, `LICENSING.md`, `NOTICE.md`, and `docs/WGO-REUSE-MAP.md`.
 - **Packaging (`MANIFEST.in`):** Retain Swift/helper/build/contract sources and license files; never bundle runtime state, credentials, real-account data, or unaudited SILK codecs. Production installs use an isolated non-editable wheel venv on internal APFS (avoid spaces/external volumes for `LaunchAgent` wrappers).
@@ -25,7 +25,7 @@
 - **Real data & credentials never enter Git:** Keep real accounts, contact labels, message bodies, keys, raw captures, and local paths out of tests, docs, receipts, and Git. Fixtures must be unmistakably synthetic.
 - **Key, URL & ACL discipline:** Keys belong in Keychain / `0600` `keys.json` only (never argv/logs/manifests). Ordinary reads redact URLs unless `--raw-urls` is passed and permitted by the caller profile. Non-owner profiles default to least-privilege `allowlist`. `sightglass-ssh-readonly` executes no shell and restricts `resource --view` to `meta`/`text`. `sightglass-mcp` pins `home`/`profile` on the server closure.
 - **Identity integrity:** Direct chats follow `v6.r2` same-shard `Name2Id` priority over `status=3`; unmapped nonzero `real_sender_id` stays `unresolved`; homonyms are never merged.
-- **Semantic privacy:** Default Tier 1 loopback; Tier 2 private/tailnet; Tier 3 external API requires exact chat allowlist (`semantic.egress_allowlist`).
+- **Semantic privacy:** Embedding and reranking each default to Tier 1 loopback. Tier 2 stays on private networks or tailnet. Tier 3 requires exact chat membership in `semantic.egress_allowlist` and must skip the query when the operation has no eligible candidates.
 - **No Pro model substitution in acceptance tests:** Acceptance runs must use the operator-selected ordinary model and reasoning intensity; report a blocker rather than substituting Pro.
 
 ## Verification & CI
@@ -33,6 +33,7 @@
 - **CI ownership:** GitHub Actions (`.github/workflows/synthetic.yml`) runs portable Linux unit tests + isolated wheel check (no `sqlcipher3`) and full macOS suite + `pyright` + isolated wheel check.
 - **Local canonical checks:**
   ```bash
+  uv run --locked --isolated python examples/synthetic_read.py
   uv run ruff format src tests examples scripts
   uv run ruff check src tests examples scripts
   uv run pyright

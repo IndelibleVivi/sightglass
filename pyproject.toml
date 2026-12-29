@@ -14,6 +14,7 @@ dependencies = [
   "cryptography>=45,<51",
   "httpx>=0.28,<1",
   "mcp[cli]>=1.22.0,<2",
+  "zstandard>=0.22,<1",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +27,6 @@ macos-wechat = [
   "pyobjc-framework-Cocoa>=10,<13; sys_platform == 'darwin'",
   "pyobjc-framework-Security>=10,<13; sys_platform == 'darwin'",
   "sqlcipher3==0.6.2; sys_platform == 'darwin'",
-  "zstandard>=0.22,<1",
 ]
 voice = [
   "silk-python>=0.2.8,<0.3; sys_platform == 'darwin' or sys_platform == 'linux'",

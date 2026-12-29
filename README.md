@@ -4,20 +4,50 @@
 
 # Sightglass
 
-**One macOS steward. Keyless everywhere else.**
+**Read WeChat conversations on your Mac. Give your tools the context they need.**
 
-Sightglass v2 is a local-first, read-only WeChat foundation for macOS: a resident Steward publishes copy-on-write encrypted APFS snapshots, decodes local attachments into a private SHA-256 CAS, maintains a dialogue-window hybrid search index, and serves keyless JSONL queries over an owner-only Unix socket (`query.sock`). Stateless consumers—local shells, sandboxed task runners, tailnet SSH peers, or an optional 5-tool MCP bridge—never touch keys or raw WeChat databases.
+Sightglass v2 is a local-first, read-only WeChat reader for macOS. Search across direct and group chats, open the messages around a hit, and inspect local attachments. The CLI returns JSONL. A resident Steward handles the database keys and serves queries over an owner-only Unix socket (`query.sock`) for local shells, sandboxed tasks, SSH clients and an optional five-tool MCP bridge.
 
-<p align="center"><img src="docs/assets/architecture.svg" alt="Sightglass v2 local-first architecture" width="100%"></p>
+## Try it with synthetic data
+
+With Git and [uv](https://docs.astral.sh/uv/) installed, run this on macOS or Linux. The example runs in a temporary directory and needs no WeChat account, Keychain access, SQLCipher or model service.
+
+```bash
+git clone https://github.com/IndelibleVivi/sightglass.git
+cd sightglass
+uv run --locked --isolated python examples/synthetic_read.py
+```
+
+The query “房租” (rent) finds a message about sharing a flat and paying a deposit. The example uses fixed eight-dimensional vectors to make the match reproducible. It also decodes a generated image and reads through the keyless socket.
+
+```json
+{
+  "schema": "sightglass.v2.synthetic-smoke.v1",
+  "broker_mode": "keyless_query_sock",
+  "sessions": 2,
+  "search_hits": 1,
+  "retrieval_mode": "hybrid",
+  "query": "房租",
+  "match": {
+    "sender": "友人甲",
+    "text": "周末去聊合租和押金细节"
+  },
+  "decoded_image_mime": "image/png"
+}
+```
 
 ## Execution modes
+
+Steward publishes encrypted copy-on-write APFS snapshots, stores decoded attachments in a private SHA-256 content store, and maintains the local search index.
+
+<p align="center"><img src="docs/assets/architecture.svg" alt="Sightglass v2 local-first architecture" width="100%"></p>
 
 | Mode | Path | Keys & DB access |
 | --- | --- | --- |
 | Mode A (default) | `sightglass` → `$SIGHTGLASS_HOME/query.sock` or `$SIGHTGLASS_SOCKET` (`0600`, same UID) | Held exclusively inside Steward; caller stays keyless |
 | Mode B (fallback) | Owner shell reads `db_snapshot/` under `flock(LOCK_SH)` | Ephemeral `0700` temp decrypt; lazily exports only needed shards and cleans up on exit/`SIGTERM`/`SIGHUP` |
 
-If `query.sock` is offline and the caller cannot read `keys.json` (for example, a sandboxed runner), `sightglass` exits `2` with `{"error":"steward_unavailable",...}` instead of guessing or returning empty results. On macOS, Mode B also includes a page-level HMAC-verified SQLCipher 4 raw decryption fallback when `sqlcipher_export` hits benign WCDB duplicate overflow references in unused tables.
+If `query.sock` is offline and the caller cannot read `keys.json` (for example, a sandboxed runner), `sightglass` exits `2` with `{"error":"steward_unavailable",...}`. If `sqlcipher_export` encounters duplicate overflow references in unused WCDB tables, Mode B folds `-wal` frames into a disposable copy and verifies page HMACs during SQLCipher 4 decryption.
 
 ## CLI reference
 
@@ -45,31 +75,24 @@ CLI and SSH default to full JSONL rows. The [MCP bridge](docs/MCP-CONTRACT.md) d
 
 ## Dialogue-window hybrid search & privacy
 
-Instead of embedding isolated one-line bubbles, Sightglass slices messages into overlapping dialogue windows (20-minute gap break, 8–15 messages / ~800 chars, 2-message overlap) indexed with CJK 1/2/3-gram + ASCII FTS5 tokens and optional normalized `float16` vectors scanned via Apple Silicon Accelerate (`vImage` + `cblas_sgemv`) with portable fallback. Hybrid results fuse lexical and dense ranks with RRF and optional cross-encoder reranking; missing vectors or rerankers degrade explicitly to `lexical_only`.
+Sightglass indexes overlapping dialogue windows (20-minute gap, 8–15 messages or about 800 characters, two-message overlap). It combines FTS5 keyword matches and optional local `float16` vector results using reciprocal rank fusion. Vector search uses Accelerate on Apple Silicon with a portable fallback.
+
+When the vector index or encoder is unavailable, `auto` and `hybrid` use keyword search. Explicit `semantic` searches require both. If optional reranking fails, the previous ranking stands. Embedding and reranking each have their own privacy tier.
 
 | Tier | Execution | Egress |
 | --- | --- | --- |
 | Tier 1 (default) | Local loopback inference (MLX / ONNX / `llama.cpp`) | Zero |
 | Tier 2 | Operator-owned private LAN or tailnet `/v1/embeddings` or `/v1/rerank` | Private network only |
-| Tier 3 (opt-in) | External hosted API | Only exact chats listed in `semantic.egress_allowlist` |
+| Tier 3 (opt-in) | External hosted API | Only windows from exact chats in `semantic.egress_allowlist`. Queries go out only for eligible candidates. |
 
 ## Thin adapters
 
 - `sightglass-ssh-readonly --profile <name>` binds SSH `authorized_keys` `ForceCommand` without invoking a shell, enforcing non-owner least-privilege ACLs, blocking `steward`/`index`/`--home`/`--profile`/`--stage-dir`, and restricting `resource --view` to `meta` or `text`.
 - `sightglass-mcp` is a stateless stdio bridge (`< 200` lines) exposing five read-only tools: `wechat_status`, `wechat_sessions`, `wechat_read`, `wechat_search`, and `wechat_resource`.
 
-## Try it with synthetic data
-
-```bash
-git clone https://github.com/IndelibleVivi/sightglass.git
-cd sightglass
-uv sync --frozen --extra dev
-uv run python examples/synthetic_read.py
-```
-
-The smoke script runs portably without WeChat, Keychain, or `sqlcipher3`: it decodes a synthetic V2 `.dat` PNG, indexes two dialogue windows with synthetic 8-dim `float16` vectors, serves keyless `query.sock`, and returns `sightglass.v2.synthetic-smoke.v1`.
-
 ## macOS native setup
+
+Reading your own account requires authorized access to the WeChat directory and operator-supplied database keys. The optional voice helper targets Apple Silicon on macOS 26.
 
 ```bash
 brew install sqlcipher poppler
@@ -81,4 +104,4 @@ Install production wheels into an isolated non-editable venv on internal APFS (a
 
 ## Hard boundaries & licensing
 
-Sightglass never writes to WeChat databases, never injects into or re-signs WeChat, never fetches URLs inside messages, and never stores real account data or credentials in Git. Software is licensed under `AGPL-3.0-only`; independent documentation and artwork follow `CC BY-NC-SA 4.0` ([LICENSING.md](LICENSING.md), [NOTICE.md](NOTICE.md), [WGO reuse map](docs/WGO-REUSE-MAP.md)). Development status lives in [Current state](docs/current-state.md).
+Sightglass opens WeChat databases read-only (`mode=ro` and `query_only`). It never injects into or re-signs WeChat, fetches URLs inside messages, or stores real account data or credentials in Git. Software is licensed under `AGPL-3.0-only`. Independent documentation and artwork follow `CC BY-NC-SA 4.0` ([LICENSING.md](LICENSING.md), [NOTICE.md](NOTICE.md), [WGO reuse map](docs/WGO-REUSE-MAP.md)). Development status lives in [Current state](docs/current-state.md).

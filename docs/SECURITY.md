@@ -9,6 +9,7 @@
 ## Keyless isolation & sandboxing
 
 - `query.sock` is bound `0600` and checks peer UID (`getpeereid` on macOS / `SO_PEERCRED` on Linux). Callers in Mode A receive only projected JSONL records.
+- Steward rejects regular files, symlinks and active listeners at its bind path. Shutdown checks the bound socket's device and inode before cleanup.
 - `--stage-dir DIR` requires an absolute, user-owned real directory (no symlinks) strictly outside `$SIGHTGLASS_HOME` and the WeChat account directory; staged copies are written `0400`.
 - `sightglass-ssh-readonly` executes no shell, strips optional leading `sightglass`, enforces a pinned caller profile (rejecting `owner` unless `--allow-owner`), blocks `steward`, `index`, `--home`, `--profile`, and `--stage-dir`, and limits `resource --view` to `meta` or `text`.
 - `sightglass-mcp` pins `home` and `profile` on the server closure and never accepts reader identity from tool arguments.
@@ -18,7 +19,18 @@
 - Ordinary reads strip URL credentials, ports, queries, and fragments; `--raw-urls` requires both explicit caller flag and `allow_raw_urls: true` in the caller profile.
 - Quoted native media and system notices expose display labels or readable text in both reading modes, including with `--raw-urls`. New search windows use the same parser. Before embedding or reranking, Sightglass also filters native XML fragments from previously indexed text in memory. Existing local index files may still contain older renderings.
 - Named non-owner profiles default to `mode: "allowlist"`, `allow_raw_urls: false`, and `max_limit: 200`. Denylists override allowlists.
-- Semantic embedding and reranking enforce three privacy tiers (`validate_endpoint_tier` in `src/sightglass/v2/search.py`): `tier1` requires loopback, `tier2` requires loopback/private/tailnet, and `tier3` requires exact chat membership in `semantic.egress_allowlist`.
+
+### Semantic requests
+
+Embedding and reranking each default to `tier1` (loopback). Set `semantic.embed.tier` and `semantic.rerank.tier` independently. Tier 2 permits loopback, private LAN and tailnet endpoints. Tier 1 and Tier 2 connect directly, bypassing environment proxies. Tier 3 permits hosted endpoints only for exact native usernames or stable `chat_id` strings in `semantic.egress_allowlist`. Display names and wildcards grant no access.
+
+For Tier 3, the following rules apply at each step.
+
+- Indexing sends only allowlisted windows. Query encoding requires at least one allowed vector visible to the caller within the requested chat, scope and time filters.
+- Reranking sends the query with allowed windows from the first `top_n` hits. Only those positions can change. Local-only hits retain their positions and scores.
+- An empty or missing allowlist, or zero eligible candidates for a step, means zero requests for that step. The caller's read permissions still apply to every result.
+
+Each step uses the same configuration for filtering and choosing its endpoint. A configuration reload cannot redirect a previously selected batch to a new destination.
 
 ## Acceptance rule
 

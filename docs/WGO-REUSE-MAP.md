@@ -1,5 +1,7 @@
 # WGO reuse map
 
+This is the historical provenance record. The unprefixed milestone names below refer to the original audit and implementation. For v2 behavior and milestone status, see the [source adapter](SOURCE-ADAPTER.md) and [implementation plan](IMPLEMENTATION-PLAN.md).
+
 ## Frozen baseline
 
 - Repository: `https://github.com/IndelibleVivi/we-groupchat-obsidian`
