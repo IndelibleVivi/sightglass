@@ -79,7 +79,9 @@ def _ext_for_mime(mime: str, fallback: str | None = None) -> str:
     return mapping.get(mime, fallback or "bin")
 
 
-def _read_regular_nofollow(path: Path, max_bytes: int = MAX_SOURCE_BYTES) -> bytes:
+def _read_regular_nofollow(
+    path: Path, max_bytes: int = MAX_SOURCE_BYTES, *, allow_hardlinks: bool = False
+) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
@@ -89,7 +91,7 @@ def _read_regular_nofollow(path: Path, max_bytes: int = MAX_SOURCE_BYTES) -> byt
         raise V2Error("resource_blocked", f"cannot open resource file: {exc}") from exc
     try:
         meta = os.fstat(fd)
-        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+        if not stat.S_ISREG(meta.st_mode) or (meta.st_nlink != 1 and not allow_hardlinks):
             raise V2Error("resource_blocked", "resource must be a single-link regular file")
         if meta.st_size > max_bytes:
             raise V2Error("resource_blocked", "resource exceeds size limit")
@@ -275,7 +277,8 @@ class V2ResourceManager:
         if not candidates:
             raise V2Error("resource_unavailable", f"file not found on disk: {spec.filename}")
         for cand in candidates:
-            data = _read_regular_nofollow(cand)
+            # WeChat 4.x hard-links repeated downloads; the declared size and MD5 still apply.
+            data = _read_regular_nofollow(cand, allow_hardlinks=True)
             if spec.declared_size is not None and len(data) != spec.declared_size:
                 continue
             if spec.declared_hash is not None:
@@ -344,7 +347,8 @@ class V2ResourceManager:
             if not path.is_file() or path.is_symlink():
                 continue
             try:
-                raw = _read_regular_nofollow(path)
+                # WeChat deduplicates identical images with hard links (`hardlink.db`).
+                raw = _read_regular_nofollow(path, allow_hardlinks=True)
                 decoded = self._decode_image_payload(raw)
                 mime = sniff_mime(decoded)
                 ext = _ext_for_mime(mime, "img")

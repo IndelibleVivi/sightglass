@@ -30,7 +30,7 @@ from sightglass.v2.ids import (
     unnamed_group_label,
 )
 from sightglass.v2.parser import ResourceSpec, parse_v2_message
-from sightglass.v2.resources import V2ResourceManager
+from sightglass.v2.resources import V2ResourceManager, _read_regular_nofollow
 from sightglass.v2.steward import StewardService
 from sightglass.v2.url_redaction import redact_text_urls, redact_url
 from tests.v2_fixtures import _png_bytes
@@ -473,10 +473,26 @@ class FileCandidateTests(unittest.TestCase):
                     target.write_bytes(good)
                     self.assertEqual(manager._resolve_file_bytes(rec, spec), (good, "report.pdf"))
                     target.unlink()
+            # WeChat 4.x hard-links repeated downloads of the same file.
+            (month_dir / "report(4).pdf").write_bytes(good)
+            os.link(month_dir / "report(4).pdf", month_dir / "report(5).pdf")
+            self.assertEqual(manager._resolve_file_bytes(rec, spec), (good, "report.pdf"))
+            for name in ("report(4).pdf", "report(5).pdf"):
+                (month_dir / name).unlink()
             (month_dir / "report(2)x.pdf").write_bytes(good)
             with self.assertRaises(V2Error) as ctx:
                 manager._resolve_file_bytes(rec, spec)
             self.assertEqual(ctx.exception.code, "resource_blocked")
+
+    def test_private_reads_still_reject_hard_links(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            original = Path(root) / "object"
+            original.write_bytes(b"synthetic")
+            os.link(original, Path(root) / "alias")
+            with self.assertRaises(V2Error) as ctx:
+                _read_regular_nofollow(original)
+            self.assertEqual(ctx.exception.code, "resource_blocked")
+            self.assertEqual(_read_regular_nofollow(original, allow_hardlinks=True), b"synthetic")
 
 
 class KeylessBrokerTests(unittest.TestCase):
