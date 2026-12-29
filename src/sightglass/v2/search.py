@@ -317,6 +317,8 @@ def _render_message_line(rec: RawMessageRecord, tz_name: str) -> str:
         raw_urls=False,
     )
     parts: list[str] = []
+    if parsed.kind == "call":
+        parts.append("[call]")
     if parsed.text:
         parts.append(" ".join(parsed.text.split()))
     if parsed.link:

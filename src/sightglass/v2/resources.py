@@ -307,7 +307,10 @@ class V2ResourceManager:
                 details=exc.details,
             ) from exc
 
-    def _resolve_image_bytes(self, rec: RawMessageRecord, spec: ResourceSpec) -> tuple[bytes, str]:
+    def _resolve_image_bytes(
+        self, rec: RawMessageRecord, spec: ResourceSpec
+    ) -> tuple[bytes, str, bool]:
+        """Return decoded image bytes, a filename, and whether only a thumbnail was on disk."""
         if self._account_dir is None:
             raise V2Error("resource_unavailable", "image resource unavailable (no source_root)")
         month = _month_for(rec.create_time, self.engine.timezone)
@@ -321,29 +324,35 @@ class V2ResourceManager:
                 month=month,
                 xml_digest=spec.declared_hash,
             )
-        candidate_paths: list[Path] = []
+        # (path, is_thumbnail). WeChat keeps only `_t.dat` until an image is opened.
+        candidates: list[tuple[Path, bool]] = []
         if entry is not None:
             base_dir = self._account_dir.joinpath(*entry.directory)
             for ext in ("_h.dat", ".dat", "_t.dat", "_M.dat"):
-                candidate_paths.append(base_dir / f"{entry.stem}{ext}")
+                candidates.append((base_dir / f"{entry.stem}{ext}", ext == "_t.dat"))
         if spec.declared_hash:
             chat_md5 = hashlib.md5(rec.chat_username.encode("utf-8")).hexdigest()
             base_dir = self._account_dir / "msg" / "attach" / chat_md5 / month / "Img"
             for ext in ("_h.dat", ".dat", "_t.dat"):
-                candidate_paths.append(base_dir / f"{spec.declared_hash}{ext}")
+                candidates.append((base_dir / f"{spec.declared_hash}{ext}", ext == "_t.dat"))
         if rec.local_id > 0:
             chat_md5 = hashlib.md5(rec.chat_username.encode("utf-8")).hexdigest()
-            candidate_paths.append(
-                self._account_dir
-                / "cache"
-                / month
-                / "Message"
-                / chat_md5
-                / "Thumb"
-                / f"{rec.local_id}_{rec.create_time}_thumb.jpg"
+            candidates.append(
+                (
+                    self._account_dir
+                    / "cache"
+                    / month
+                    / "Message"
+                    / chat_md5
+                    / "Thumb"
+                    / f"{rec.local_id}_{rec.create_time}_thumb.jpg",
+                    True,
+                )
             )
+        # Prefer any full-size copy over a thumbnail; the sort keeps native order otherwise.
+        candidates.sort(key=lambda item: item[1])
         last_err: V2Error | None = None
-        for path in candidate_paths:
+        for path, thumbnail in candidates:
             if not path.is_file() or path.is_symlink():
                 continue
             try:
@@ -352,7 +361,7 @@ class V2ResourceManager:
                 decoded = self._decode_image_payload(raw)
                 mime = sniff_mime(decoded)
                 ext = _ext_for_mime(mime, "img")
-                return decoded, f"image_{rec.local_id or rec.rowid}.{ext}"
+                return decoded, f"image_{rec.local_id or rec.rowid}.{ext}", thumbnail
             except V2Error as exc:
                 last_err = exc
         if last_err is not None:
@@ -390,12 +399,20 @@ class V2ResourceManager:
 
     def _materialize(self, rec: RawMessageRecord, spec: ResourceSpec) -> dict[str, Any]:
         warm = self._read_binding(rec.msg_id, spec.index)
-        if warm is not None:
+        # Cached thumbnails are rechecked, so a full image downloaded later replaces them.
+        if warm is not None and (spec.kind != "image" or warm.get("variant") == "full"):
             return {**warm, "cached": True}
+        variant: str | None = None
         if spec.kind == "file":
             data, filename = self._resolve_file_bytes(rec, spec)
         elif spec.kind == "image":
-            data, filename = self._resolve_image_bytes(rec, spec)
+            try:
+                data, filename, thumbnail = self._resolve_image_bytes(rec, spec)
+            except V2Error:
+                if warm is None:
+                    raise
+                return {**warm, "cached": True}
+            variant = "thumbnail" if thumbnail else "full"
         elif spec.kind == "voice":
             data, filename = self._resolve_voice_bytes(rec)
         else:
@@ -413,6 +430,8 @@ class V2ResourceManager:
             "cas_path": str(obj_path),
             "cached": obj_existed,
         }
+        if variant is not None:
+            record["variant"] = variant
         self._write_binding(
             rec.msg_id, spec.index, {k: v for k, v in record.items() if k != "cached"}
         )
@@ -660,6 +679,8 @@ class V2ResourceManager:
                 payload["sha256"] = warm["sha256"]
                 payload["mime"] = warm["mime"]
                 payload["byte_size"] = warm["byte_size"]
+                if "variant" in warm:
+                    payload["variant"] = warm["variant"]
             return payload, warnings
 
         mat = self._materialize(rec, spec)
@@ -667,6 +688,7 @@ class V2ResourceManager:
         sha = str(mat["sha256"])
         mime = str(mat["mime"])
         filename = str(mat["filename"])
+        variant = {"variant": mat["variant"]} if "variant" in mat else {}
 
         if view == "path":
             if spec.kind == "image" and filename.endswith(".img"):
@@ -685,6 +707,7 @@ class V2ResourceManager:
                 "mime": mime,
                 "byte_size": mat["byte_size"],
                 "cached": mat["cached"],
+                **variant,
                 "path": str(delivered),
             }, warnings
 
@@ -766,6 +789,7 @@ class V2ResourceManager:
                     "sha256": p_sha,
                     "mime": p_mime,
                     "cached": mat["cached"],
+                    **variant,
                 },
                 p_path,
                 filename=f"preview_{Path(filename).stem}.{_ext_for_mime(p_mime, 'img')}",

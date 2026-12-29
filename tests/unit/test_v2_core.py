@@ -138,6 +138,11 @@ class ParserTests(unittest.TestCase):
                 "[image]",
             ),
             ('<![CDATA[<msg><other opaque="fixture"/></msg>]]>', "[引用消息]"),
+            (
+                "&lt;voipmsg type=&quot;VoIPBubbleMsg&quot;&gt;&lt;VoIPBubbleMsg&gt;"
+                "&lt;msg&gt;通话时长 01:02&lt;/msg&gt;&lt;/VoIPBubbleMsg&gt;&lt;/voipmsg&gt;",
+                "[call]",
+            ),
             ("<![CDATA[<code>普通引用</code>]]>", "<code>普通引用</code>"),
             ("<![CDATA[HTML 示例里有 <img> 标签]]>", "HTML 示例里有 <img> 标签"),
         ]:
@@ -165,6 +170,37 @@ class ParserTests(unittest.TestCase):
                             "text": expected,
                         },
                     )
+
+    def test_call_records_show_the_outcome_without_native_xml(self) -> None:
+        bubble = (
+            '<voipmsg type="VoIPBubbleMsg"><VoIPBubbleMsg><msg><![CDATA[{}]]></msg>'
+            "<room_type>1</room_type><roomid>12345</roomid><roomkey>67890</roomkey>"
+            "</VoIPBubbleMsg></voipmsg>"
+        )
+        for raw_content, expected in [
+            (bubble.format("通话时长 01:02"), "通话时长 01:02"),
+            (bubble.format("对方已取消"), "对方已取消"),
+            (bubble.format("已拒绝"), "已拒绝"),
+            # Invite records can carry sibling roots and no display text.
+            (
+                "<voipinvitemsg><roomid>12345</roomid><status>0</status></voipinvitemsg>"
+                "<voiplocalinfo><duration>9</duration></voiplocalinfo>",
+                "",
+            ),
+            ("<voipmsg><broken", ""),
+        ]:
+            with self.subTest(expected=expected, raw=raw_content[:24]):
+                parsed = parse_v2_message(
+                    chat_username="wxid_fixture",
+                    is_group=False,
+                    sender_id="wxid_fixture",
+                    local_type=50,
+                    raw_content=raw_content,
+                    content_type=0,
+                    raw_urls=False,
+                )
+                self.assertEqual((parsed.kind, parsed.text), ("call", expected))
+                self.assertNotIn("roomkey", parsed.text)
 
     def test_system_xml_exposes_the_notice_only(self) -> None:
         for payload, expected in [
@@ -382,7 +418,7 @@ class ImageStageTests(unittest.TestCase):
                 name = "示" * 96 + ".img" if suffix == ".webp" else "fixture.img"
                 with (
                     mock.patch.object(
-                        manager, "_resolve_image_bytes", return_value=(data, name)
+                        manager, "_resolve_image_bytes", return_value=(data, name, False)
                     ) as decode,
                     mock.patch("sightglass.v2.resources.shutil.which", return_value=None),
                 ):
@@ -421,7 +457,7 @@ class ImageStageTests(unittest.TestCase):
             data = _png_bytes()
             with (
                 mock.patch.object(
-                    manager, "_resolve_image_bytes", return_value=(data, "fixture.img")
+                    manager, "_resolve_image_bytes", return_value=(data, "fixture.img", False)
                 ),
                 mock.patch("sightglass.v2.resources.shutil.which", return_value=None),
             ):
@@ -493,6 +529,89 @@ class FileCandidateTests(unittest.TestCase):
                 _read_regular_nofollow(original)
             self.assertEqual(ctx.exception.code, "resource_blocked")
             self.assertEqual(_read_regular_nofollow(original, allow_hardlinks=True), b"synthetic")
+
+
+class ImageVariantTests(unittest.TestCase):
+    def test_cached_thumbnail_is_replaced_once_the_full_image_exists(self) -> None:
+        thumb = _png_bytes()
+        full = _png_bytes() + b"\x00synthetic full image"
+        with tempfile.TemporaryDirectory() as root:
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            engine = mock.Mock(source_root=None)
+            manager = V2ResourceManager(home, engine)
+            rec = mock.Mock(
+                msg_id=encode_msg_id("fixture", "s", (9,)),
+                chat_username="fixture",
+                is_group=False,
+                sender_id="example",
+                local_type=3,
+                content_type=0,
+                raw_content="<msg><img/></msg>",
+            )
+            engine.locate_message_raw.return_value = (rec, [])
+            owner = CallerProfile.owner_default()
+            results = [
+                (thumb, "image_9.png", True),
+                V2Error("resource_unavailable", "synthetic outage"),
+                (full, "image_9.png", False),
+            ]
+            with (
+                mock.patch.object(manager, "_resolve_image_bytes", side_effect=results) as resolve,
+                mock.patch("sightglass.v2.resources.shutil.which", return_value=None),
+            ):
+
+                def preview() -> dict:
+                    row, _ = manager.resource(rec.msg_id, owner, view="preview", inline=True)
+                    return row
+
+                first = preview()
+                self.assertEqual(first["variant"], "thumbnail")
+                self.assertEqual(base64.b64decode(first["data_base64"]), thumb)
+                # A failed recheck keeps serving the cached thumbnail.
+                second = preview()
+                self.assertEqual(
+                    (second["variant"], second["sha256"]), ("thumbnail", first["sha256"])
+                )
+                third = preview()
+                self.assertEqual(third["variant"], "full")
+                self.assertEqual(base64.b64decode(third["data_base64"]), full)
+                meta, _ = manager.resource(rec.msg_id, owner, view="meta")
+                self.assertEqual(meta["variant"], "full")
+                # A full image is final, so later reads come straight from the cache.
+                fourth = preview()
+                self.assertTrue(fourth["cached"])
+                self.assertEqual(resolve.call_count, 3)
+
+    def test_full_copy_wins_over_an_earlier_thumbnail_candidate(self) -> None:
+        thumb = _png_bytes()
+        full = _png_bytes() + b"\x00synthetic full image"
+        with tempfile.TemporaryDirectory() as root:
+            account = Path(root) / "account"
+            indexed = account / "msg" / "attach" / "indexed" / "2024-12" / "Img"
+            indexed.mkdir(parents=True)
+            (indexed / "stem_t.dat").write_bytes(thumb)
+            chat = "100@chatroom"
+            digest = "ab" * 16
+            hashed = account / "msg" / "attach" / hashlib.md5(chat.encode()).hexdigest()
+            hashed = hashed / "2024-12" / "Img"
+            hashed.mkdir(parents=True)
+            (hashed / f"{digest}.dat").write_bytes(full)
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            engine = mock.Mock(source_root=account / "db_storage", timezone="Asia/Shanghai")
+            engine.auxiliary_shards.return_value = ("message/message_resource.db",)
+            manager = V2ResourceManager(home, engine)
+            rec = mock.Mock(create_time=1_735_000_000, chat_username=chat, local_id=0, rowid=5)
+            spec = ResourceSpec(index=0, kind="image", declared_hash=digest)
+            entry = mock.Mock(directory=("msg", "attach", "indexed", "2024-12", "Img"), stem="stem")
+            index = mock.Mock(return_value=mock.Mock(entry_for=mock.Mock(return_value=entry)))
+            with mock.patch("sightglass.v2.resources.NativeImageIndex", index):
+                data, _, thumbnail = manager._resolve_image_bytes(rec, spec)
+                self.assertEqual((data, thumbnail), (full, False))
+                (hashed / f"{digest}.dat").unlink()
+                data, _, thumbnail = manager._resolve_image_bytes(rec, spec)
+                self.assertEqual((data, thumbnail), (thumb, True))
 
 
 class KeylessBrokerTests(unittest.TestCase):

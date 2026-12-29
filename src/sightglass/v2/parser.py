@@ -27,9 +27,13 @@ _MEDIA_LABELS = {
     "voicemsg": "[voice]",
     "emoji": "[sticker]",
     "location": "[location]",
+    "voipmsg": "[call]",
+    "voipinvitemsg": "[call]",
 }
 _NATIVE_ROOT = re.compile(
-    r"<(msg|appmsg|sysmsg|sysmsgtemplate|revokemsg|img|videomsg|voicemsg|emoji|location)\b", re.I
+    r"<(msg|appmsg|sysmsg|sysmsgtemplate|revokemsg|img|videomsg|voicemsg|emoji|location"
+    r"|voipmsg|voipinvitemsg)\b",
+    re.I,
 )
 _NATIVE_PREFIX = re.compile(r"[\s\ufeff]*(?:[^\s:<>]+:\s*)?(?:<\?xml[^>]*>\s*)?", re.I)
 _MEDIA_ATTRIBUTE = re.compile(r"\b(?:\w*aeskey|cdn\w*url)\s*=", re.I)
@@ -412,6 +416,15 @@ def parse_v2_message(
             text="",
             resources=[ResourceSpec(index=0, kind="sticker", declared_hash=_xml_md5(root))],
         )
+
+    if msg_type == 50:
+        # Call records. The bubble text is WeChat's own outcome line, such as a duration,
+        # a cancellation or a decline; the message sender is the caller.
+        root = _parse_xml_safe(content)
+        outcome = None
+        if root is not None:
+            outcome = root.findtext(".//VoIPBubbleMsg/msg") or root.findtext(".//display_content")
+        return ParsedV2Message(kind="call", text=_bounded(outcome, _MAX_LABEL_CHARS) or "")
 
     if msg_type == 49:
         root = _parse_xml_safe(content)
