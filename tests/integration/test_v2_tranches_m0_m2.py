@@ -1006,6 +1006,106 @@ time.sleep(30)
         finally:
             eng.close()
 
+    def test_group_cards_strangers_substring_resolve_and_session_filters(self) -> None:
+        from sightglass.v2.config import CallerProfile, KeyStore
+        from sightglass.v2.engine import V2Engine
+
+        def _pb_bytes(num: int, data: bytes) -> bytes:
+            return bytes([(num << 3) | 2, len(data)]) + data
+
+        room_id = "20002@chatroom"
+        stranger_id = "wxid_stranger_card"
+        friend_nick_id = "wxid_friend_card"
+        now_ts = int(time.time()) - 120
+        room_blob = _pb_bytes(
+            1,
+            _pb_bytes(1, stranger_id.encode()) + _pb_bytes(2, "组长-小林".encode()),
+        ) + _pb_bytes(
+            1,
+            _pb_bytes(1, friend_nick_id.encode()) + _pb_bytes(2, "群名片会被备注覆盖".encode()),
+        )
+        c = self._open_rw("contact/contact.db")
+        try:
+            c.execute("CREATE TABLE stranger(username TEXT, nick_name TEXT)")
+            c.execute("CREATE TABLE chat_room(username TEXT, ext_buffer BLOB)")
+            c.execute("INSERT INTO contact VALUES (?, ?, ?)", (room_id, "项目协作群", ""))
+            c.execute(
+                "INSERT INTO contact VALUES (?, ?, ?)", (friend_nick_id, "原昵称", "备注优先")
+            )
+            c.execute("INSERT INTO stranger VALUES (?, ?)", (stranger_id, "路人昵称"))
+            c.execute("INSERT INTO chat_room VALUES (?, ?)", (room_id, room_blob))
+            c.commit()
+        finally:
+            c.close()
+
+        s = self._open_rw("session/session.db")
+        try:
+            s.execute("INSERT INTO SessionTable VALUES (?, ?, ?)", (room_id, 3, now_ts))
+            s.commit()
+        finally:
+            s.close()
+
+        m0 = self._open_rw("message/message_0.db")
+        try:
+            m0.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (10, ?)", (stranger_id,))
+            m0.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (11, ?)", (friend_nick_id,))
+            tbl = _create_msg_table(m0, room_id)
+            m0.executemany(
+                f"INSERT INTO [{tbl}] VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (1, 901, 1, 1, 10, now_ts - 10, 0, f"{stranger_id}:\n我改了群名片", 0, None),
+                    (2, 902, 1, 2, 11, now_ts, 0, f"{friend_nick_id}:\n收到", 0, None),
+                ],
+            )
+            m0.commit()
+        finally:
+            m0.close()
+
+        pub = SnapshotPublisher(self.home, self.source_root, wechat_plist=self.plist_path)
+        pub.refresh()
+        keys = KeyStore.load(self.home.keys_path, home=self.home)
+        eng = V2Engine(self.home, keys, cache_connections=True)
+        try:
+            # contacts must NOT be polluted by stranger table.
+            contacts, _ = eng.contacts(CallerProfile.owner_default())
+            self.assertNotIn(stranger_id, {row["raw_id"] for row in contacts})
+
+            # Unique substring match resolves cleanly; ambiguous substring fails closed.
+            rows, _ = eng.read("协作", CallerProfile.owner_default())
+            self.assertEqual([r["sender"] for r in rows], ["组长-小林", "备注优先"])
+            with self.assertRaises(V2Error) as amb:
+                eng.read("张", CallerProfile.owner_default())
+            self.assertEqual(amb.exception.code, "chat_ambiguous")
+
+            # Group summary carries sender prefix; --unread and --hours filter properly.
+            sess, _ = eng.sessions(CallerProfile.owner_default(), unread_only=True, hours=1.0)
+            self.assertEqual([r["raw_id"] for r in sess], [room_id])
+            self.assertEqual(sess[0]["summary"], "备注优先: 收到")
+
+            # Diagnostics surface last_embed_error and last_index_error.
+            st, _ = eng.status(
+                diagnostic=True,
+                broker_online=True,
+                last_embed_error="semantic_unavailable",
+                last_index_error="key_refresh_required",
+            )
+            self.assertEqual(st["last_embed_error"], "semantic_unavailable")
+            self.assertEqual(st["last_index_error"], "key_refresh_required")
+        finally:
+            eng.close()
+
+        # Opportunistic refresh and background lexical sync on Steward.
+        svc = StewardService(self.home, source_root=self.source_root, wechat_plist=self.plist_path)
+        svc.start()
+        try:
+            svc._last_refresh_check_mono = 0.0
+            svc._maybe_opportunistic_refresh()
+            self.assertIsNone(svc.last_refresh_error)
+            svc._background_index_once_safe()
+            self.assertIsNone(svc.last_index_error)
+        finally:
+            svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,18 +8,29 @@ import io
 import json
 import os
 import socket
+import struct
 import tempfile
 import threading
+import time
 import unittest
+import zipfile
 from contextlib import suppress
 from pathlib import Path
 from unittest import mock
 
 import zstandard
 
-from sightglass.resources.processors import sniff_mime
+from sightglass.contracts.errors import SightglassError
+from sightglass.resources.processors import (
+    DOCX_MIME,
+    PPTX_MIME,
+    XLSX_MIME,
+    extract_ooxml_text,
+    sniff_mime,
+)
 from sightglass.v2.cli import run_cli
 from sightglass.v2.config import CallerProfile, KeyStore, V2Home
+from sightglass.v2.engine import _parse_room_data_blob
 from sightglass.v2.errors import V2Error
 from sightglass.v2.ids import (
     chat_id_for,
@@ -386,6 +397,340 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(oversized.forwarded_items, [])
         assert oversized.forwarded_meta is not None
         self.assertEqual(oversized.forwarded_meta["parse_state"], "unreadable")
+
+    def test_daily_wechat_message_types_and_full_64_forward_cap(self) -> None:
+        loc = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=48,
+            raw_content='<msg><location poiname="静安咖啡馆" label="上海市示例路1号"/></msg>',
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((loc.kind, loc.text), ("location", "静安咖啡馆 · 上海市示例路1号"))
+
+        card = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=42,
+            raw_content='<msg nickname="示例丙" alias="demo_c" />',
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((card.kind, card.text), ("contact_card", "示例丙 (demo_c)"))
+
+        finder = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>51</type><title></title>"
+                "<finderFeed><nickname>频道主</nickname><desc>晚霞延时摄影</desc></finderFeed>"
+                "</appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual(finder.kind, "link")
+        self.assertEqual(finder.text, "频道主: 晚霞延时摄影")
+
+        music = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>3</type><title>夜航船</title>"
+                "<url>https://music.example.org/t?k=1</url></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((music.kind, music.text), ("link", "夜航船"))
+
+        transfer = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>2000</type><title>微信转账</title>"
+                "<wcpayinfo><feedesc>￥88.00</feedesc><pay_memo>午饭AA</pay_memo></wcpayinfo>"
+                "</appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual(
+            (transfer.kind, transfer.text), ("transfer", "￥88.00 · 午饭AA · 微信转账")
+        )
+
+        packet = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>2001</type>"
+                "<wcpayinfo><sendertitle>恭喜发财</sendertitle></wcpayinfo></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((packet.kind, packet.text), ("red_packet", "恭喜发财"))
+
+        pat = parse_v2_message(
+            chat_username="100@chatroom",
+            is_group=True,
+            sender_id="system",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>62</type>"
+                "<patmsg><records><record><templatestr>甲拍了拍乙</templatestr></record></records>"
+                "</patmsg></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((pat.kind, pat.text), ("system", "甲拍了拍乙"))
+
+        note = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>24</type><title>清单笔记</title>"
+                "<recorditem><![CDATA[<recordinfo><datalist count='1'>"
+                "<dataitem><datadesc>第一项</datadesc></dataitem>"
+                "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual(note.kind, "note")
+        self.assertEqual(note.forwarded_items[0]["text"], "第一项")
+
+        big_file = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>74</type><title>slides.pptx</title>"
+                "<appattach><totallen>2048</totallen><fileext>pptx</fileext></appattach>"
+                "</appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((big_file.kind, big_file.resources[0].filename), ("file", "slides.pptx"))
+
+        generic = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>999</type><title>公告标题</title>"
+                "<des>详情 https://u:p@ex.org/a?s=1</des></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        self.assertEqual((generic.kind, generic.text), ("app", "公告标题 — 详情 https://ex.org/a"))
+
+        # Full parser mode raises forward cap up to 64 items.
+        items_70 = "".join(
+            f'<dataitem datatype="1"><datadesc>条目{i}</datadesc></dataitem>' for i in range(70)
+        )
+        fwd_full = parse_v2_message(
+            chat_username="100@chatroom",
+            is_group=True,
+            sender_id="wxid_bob",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>19</type><title>长转发</title>"
+                f"<recorditem><![CDATA[<recordinfo><datalist count='70'>{items_70}"
+                "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+            max_forwarded_items=64,
+        )
+        self.assertEqual(len(fwd_full.forwarded_items), 64)
+        assert fwd_full.forwarded_meta is not None
+        self.assertTrue(fwd_full.forwarded_meta["truncated"])
+
+        # Quoted location displays cleanly.
+        quoted_loc = parse_v2_message(
+            chat_username="wxid_alice",
+            is_group=False,
+            sender_id="wxid_alice",
+            local_type=49,
+            raw_content=(
+                "<msg><appmsg><type>57</type><title>到了</title>"
+                "<refermsg><svrid>55</svrid><displayname>甲</displayname>"
+                '<content>&lt;msg&gt;&lt;location poiname="地铁站" label="A口"/&gt;&lt;/msg&gt;'
+                "</content></refermsg></appmsg></msg>"
+            ),
+            content_type=0,
+            raw_urls=False,
+        )
+        assert quoted_loc.reply_to is not None
+        self.assertEqual(quoted_loc.reply_to["text"], "地铁站 · A口")
+
+    def test_room_data_protobuf_parser_is_bounded_and_safe(self) -> None:
+        def _field_bytes(num: int, data: bytes) -> bytes:
+            return bytes([(num << 3) | 2, len(data)]) + data
+
+        member = _field_bytes(1, b"wxid_member_1") + _field_bytes(2, "院系-示例甲".encode())
+        blob = _field_bytes(1, member) + struct.pack("<BB", (2 << 3) | 0, 1)
+        self.assertEqual(_parse_room_data_blob(blob), {"wxid_member_1": "院系-示例甲"})
+        self.assertEqual(_parse_room_data_blob(b"\xff\xff\xff"), {})
+
+
+class OfficeExtractionAndPruneTests(unittest.TestCase):
+    @staticmethod
+    def _zip_bytes(files: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, body in files.items():
+                zf.writestr(name, body)
+        return buf.getvalue()
+
+    def test_ooxml_sniff_extract_and_entity_rejection(self) -> None:
+        docx = self._zip_bytes(
+            {
+                "word/document.xml": (
+                    b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b"<w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:tab/><w:r><w:t>World</w:t></w:r></w:p>"
+                    b"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc>"
+                    b"<w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                    b"</w:body></w:document>"
+                )
+            }
+        )
+        self.assertEqual(sniff_mime(docx), DOCX_MIME)
+        self.assertEqual(extract_ooxml_text(docx, DOCX_MIME), "Hello\tWorld\nA1\tB1")
+
+        xlsx = self._zip_bytes(
+            {
+                "xl/workbook.xml": (
+                    b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    b'<sheets><sheet name="Summary" r:id="rId1"/></sheets></workbook>'
+                ),
+                "xl/_rels/workbook.xml.rels": (
+                    b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    b'<Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'
+                ),
+                "xl/sharedStrings.xml": (
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    "<si><t>项目</t></si></sst>"
+                ).encode(),
+                "xl/worksheets/sheet1.xml": (
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<sheetData><row r="1">'
+                    '<c r="A1" t="s"><v>0</v></c>'
+                    '<c r="C1" t="inlineStr"><is><t>完成</t></is></c>'
+                    "</row></sheetData></worksheet>"
+                ).encode(),
+            }
+        )
+        self.assertEqual(sniff_mime(xlsx), XLSX_MIME)
+        self.assertEqual(extract_ooxml_text(xlsx, XLSX_MIME), "[Sheet: Summary]\n项目\t\t完成")
+
+        pptx = self._zip_bytes(
+            {
+                "ppt/presentation.xml": b"<p:presentation/>",
+                "ppt/slides/slide2.xml": (
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<a:p><a:r><a:t>第二页</a:t></a:r></a:p></p:sld>"
+                ).encode(),
+                "ppt/slides/slide1.xml": (
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<a:p><a:r><a:t>首页</a:t></a:r></a:p></p:sld>"
+                ).encode(),
+            }
+        )
+        self.assertEqual(sniff_mime(pptx), PPTX_MIME)
+        self.assertEqual(
+            extract_ooxml_text(pptx, PPTX_MIME), "[Slide 1]\n首页\n\n[Slide 2]\n第二页"
+        )
+
+        bomb = self._zip_bytes(
+            {
+                "word/document.xml": b'<!DOCTYPE foo [<!ENTITY x "y">]><w:document/>',
+            }
+        )
+        with self.assertRaises(SightglassError):
+            extract_ooxml_text(bomb, DOCX_MIME)
+
+    def test_prune_cas_evicts_old_and_oversized_while_preserving_transcripts(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            mgr = V2ResourceManager(home, mock.Mock(source_root=None))
+            sha_old, path_old, _ = mgr._store_cas(b"a" * 100)
+            sha_mid, path_mid, _ = mgr._store_cas(b"b" * 100)
+            sha_new, path_new, _ = mgr._store_cas(b"c" * 100)
+            now = time.time()
+            os.utime(path_old, (now - 40 * 86400, now - 40 * 86400))
+            os.utime(path_mid, (now - 10 * 86400, now - 10 * 86400))
+            os.utime(path_new, (now - 1 * 86400, now - 1 * 86400))
+            mgr._write_binding("sgmsg_old", 0, {"sha256": sha_old})
+            mgr._write_binding("sgmsg_mid", 0, {"sha256": sha_mid})
+            mgr._write_binding("sgmsg_new", 0, {"sha256": sha_new})
+            mgr._save_msg_transcript("sgmsg_old", 0, {"text": "保留语音转写"})
+
+            dry = mgr.prune_cas(max_bytes=150, max_age_days=30, dry_run=True)
+            self.assertEqual((dry["removed_objects"], dry["removed_bindings"]), (2, 2))
+            self.assertEqual(dry["transcripts_preserved"], 1)
+            self.assertTrue(path_old.is_file())
+
+            real = mgr.prune_cas(max_bytes=150, max_age_days=30, dry_run=False)
+            self.assertEqual((real["removed_objects"], real["removed_bindings"]), (2, 2))
+            self.assertEqual((real["remaining_objects"], real["remaining_bytes"]), (1, 100))
+            self.assertFalse(path_old.exists())
+            self.assertFalse(path_mid.exists())
+            self.assertTrue(path_new.is_file())
+            self.assertEqual(mgr.cached_voice_text("sgmsg_old", 0), "保留语音转写")
+
+    def test_hydrate_voice_rows_caches_transcribes_and_isolates_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = V2Home(Path(root) / "home")
+            home.ensure_private_dirs()
+            mgr = V2ResourceManager(home, mock.Mock(source_root=None))
+            id_cached = encode_msg_id("wxid_a", "s", (1,))
+            id_new = encode_msg_id("wxid_a", "s", (2,))
+            id_fail = encode_msg_id("wxid_a", "s", (3,))
+            mgr._save_msg_transcript(id_cached, 0, {"text": "已缓存转写"})
+            rows = [
+                {"msg_id": id_cached, "kind": "voice", "text": ""},
+                {"msg_id": id_new, "kind": "voice", "text": ""},
+                {"msg_id": id_fail, "kind": "voice", "text": ""},
+            ]
+
+            def fake_resource(msg_id: str, *_args: object, **_kwargs: object):
+                if msg_id == id_fail:
+                    raise V2Error("resource_unavailable", "missing audio")
+                return {"text": "现转文字"}, []
+
+            with mock.patch.object(mgr, "resource", side_effect=fake_resource):
+                warns = mgr.hydrate_voice_rows(rows, CallerProfile.owner_default(), transcribe=True)
+            self.assertEqual(rows[0]["text"], "已缓存转写")
+            self.assertTrue(rows[0]["derived"])
+            self.assertEqual(rows[1]["text"], "现转文字")
+            self.assertTrue(rows[1]["derived"])
+            self.assertEqual(rows[2]["text"], "")
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(warns[0]["warning"], "voice_transcribe_failed")
 
 
 class ImageStageTests(unittest.TestCase):

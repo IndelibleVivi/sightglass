@@ -89,7 +89,7 @@ class CompactTests(unittest.TestCase):
             for i, second in enumerate([1, 2, 3, 3, 4, 5, 6], start=1)
         ]
         rows[4].update(kind="voice", resources=[{"kind": "voice", "index": 0}])
-        rows[5]["text"] = "长" * 2400
+        rows[5]["text"] = "长" * 4500
         (page,) = compact_rows("read", rows)
         texts = page["messages"]
         self.assertNotIn("msg_id", texts[1])
@@ -97,7 +97,8 @@ class CompactTests(unittest.TestCase):
         for idx in (0, 2, 3, 4, 5, 6):
             self.assertEqual(texts[idx]["msg_id"], rows[idx]["msg_id"])
         self.assertTrue(texts[5]["truncated"])
-        self.assertLess(len(texts[5]["text"]), len(rows[5]["text"]))
+        self.assertEqual(texts[5]["omitted_chars"], 404)
+        self.assertEqual(texts[5]["text"], "长" * 4096 + "…[+404 chars truncated]")
         (filtered,) = compact_rows("read", rows, {"speaker": "self"})
         self.assertEqual(filtered["messages"][1]["msg_id"], rows[1]["msg_id"])
 
@@ -188,28 +189,77 @@ class CompactTests(unittest.TestCase):
         quote = {"msg_id": None, "sender": "同名", "text": "引" * 257}
         link = {"display_url": "https://example.test/page", "description": "摘要"}
         raw_link = {**link, "url": "https://example.test/page?demo=1"}
+        many_items = [{"text": f"转发{i}"} for i in range(10)]
         rows = [
-            message(1, kind="reply", text="长" * 1025, reply_to=quote),
-            message(2, kind="link", link=link),
-            message(3, kind="link", link=raw_link),
+            message(1, kind="reply", text="长" * 4097, reply_to=quote),
+            message(2, kind="text", text="中" * 1025),
+            message(3, kind="link", link=link),
+            message(4, kind="link", link=raw_link),
             message(
-                4,
+                5,
                 kind="forwarded_chat",
-                forwarded_items=[{"text": "转发"}],
-                forwarded_meta={"returned_count": 1, "truncated": False},
+                forwarded_items=many_items,
+                forwarded_meta={"total_count": 10, "returned_count": 10, "truncated": False},
             ),
+            message(6, kind="voice", text="转写内容", derived=True),
         ]
         (page,) = compact_rows("read", rows)
-        reply, redacted, raw, forwarded = page["messages"]
+        reply, medium, redacted, raw, forwarded, voice = page["messages"]
         self.assertEqual(reply["msg_id"], rows[0]["msg_id"])
-        self.assertEqual(reply["text"], "长" * 1024)
+        self.assertEqual(reply["text"], "长" * 4096 + "…[+1 chars truncated]")
         self.assertTrue(reply["truncated"])
-        self.assertEqual(reply["reply_to"], {**quote, "text": "引" * 256, "truncated": True})
+        self.assertEqual(reply["omitted_chars"], 1)
+        self.assertEqual(
+            reply["reply_to"],
+            {
+                **quote,
+                "text": "引" * 256 + "…[+1 chars truncated]",
+                "truncated": True,
+                "omitted_chars": 1,
+            },
+        )
         self.assertEqual(len(quote["text"]), 257)
+        self.assertEqual(medium["text"], "中" * 1025)
+        self.assertNotIn("truncated", medium)
         self.assertEqual(redacted["link"], link)
         self.assertEqual(raw["link"], raw_link)
-        self.assertEqual(forwarded["forwarded_items"], rows[3]["forwarded_items"])
-        self.assertEqual(forwarded["forwarded_meta"], rows[3]["forwarded_meta"])
+        self.assertEqual(len(forwarded["forwarded_items"]), 8)
+        self.assertTrue(forwarded["forwarded_meta"]["truncated"])
+        self.assertEqual(forwarded["forwarded_meta"]["returned_count"], 8)
+        self.assertEqual(voice["derived"], True)
+        self.assertEqual(voice["text"], "转写内容")
+
+        # Single-anchor expansion with context=0 never truncates text, quote, or forwards.
+        (expanded_reply,) = compact_rows(
+            "read", [rows[0]], {"around": rows[0]["msg_id"], "context": 0}
+        )
+        exp_msg = expanded_reply["messages"][0]
+        self.assertEqual(exp_msg["text"], "长" * 4097)
+        self.assertNotIn("truncated", exp_msg)
+        self.assertEqual(exp_msg["reply_to"]["text"], "引" * 257)
+        self.assertNotIn("truncated", exp_msg["reply_to"])
+
+        (expanded_fwd,) = compact_rows(
+            "read", [rows[4]], {"around": rows[4]["msg_id"], "context": 0}
+        )
+        self.assertEqual(len(expanded_fwd["messages"][0]["forwarded_items"]), 10)
+        self.assertFalse(expanded_fwd["messages"][0]["forwarded_meta"]["truncated"])
+
+        # Search compact still clips at 1024 chars with inline tail and omitted_chars.
+        hit = {
+            "chat_id": CHAT,
+            "chat": "Synthetic reading group",
+            "kind": "group",
+            "focus_msg_id": rows[1]["msg_id"],
+            "retrieval_mode": "lexical_only",
+            "coverage": {"scope": "all"},
+            "messages": [rows[1]],
+        }
+        (search_hit,) = compact_rows("search", [hit])
+        sm = search_hit["messages"][0]
+        self.assertTrue(sm["truncated"])
+        self.assertEqual(sm["omitted_chars"], 1)
+        self.assertEqual(sm["text"], "中" * 1024 + "…[+1 chars truncated]")
 
     def test_mcp_projects_on_client_preserving_full_output_and_warnings(self) -> None:
         server = build_mcp_server(profile="synthetic")

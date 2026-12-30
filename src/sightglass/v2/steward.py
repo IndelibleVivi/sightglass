@@ -99,6 +99,8 @@ def dispatch_request(
     broker_online: bool,
     search_index: V2SearchIndex | None = None,
     last_refresh_error: str | None = None,
+    last_embed_error: str | None = None,
+    last_index_error: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Execute one structured read-only v2 request against either execution backend."""
     op = str(request.get("op") or "")
@@ -111,13 +113,18 @@ def dispatch_request(
             diagnostic=bool(args.get("diagnostic", False)),
             broker_online=broker_online,
             last_refresh_error=last_refresh_error,
+            last_embed_error=last_embed_error,
+            last_index_error=last_index_error,
         )
         return [row], warnings
     if op == "sessions":
+        hours = float(args["hours"]) if args.get("hours") is not None else None
         return engine.sessions(
             profile,
             limit=int(args.get("limit", 20)),
             kind=str(args.get("kind", "all")),
+            unread_only=bool(args.get("unread", False)),
+            hours=hours,
         )
     if op == "contacts":
         return engine.contacts(
@@ -131,7 +138,7 @@ def dispatch_request(
         )
     if op == "read":
         hours = float(args["hours"]) if args.get("hours") is not None else None
-        return engine.read(
+        rows, warnings = engine.read(
             str(args.get("chat") or ""),
             profile,
             limit=int(args.get("limit", 100)),
@@ -144,6 +151,14 @@ def dispatch_request(
             raw_urls=bool(args.get("raw_urls", False)),
             time_hints=bool(args.get("time_hints", False)),
         )
+        extra_warns = resources.hydrate_voice_rows(
+            rows,
+            profile,
+            transcribe=bool(args.get("transcribe", False)),
+        )
+        if extra_warns:
+            warnings = [*warnings, *extra_warns]
+        return rows, warnings
     if op == "resource":
         row, warnings = resources.resource(
             str(args.get("msg_id") or ""),
@@ -176,6 +191,7 @@ def dispatch_request(
             limit=int(args.get("limit", 30)),
             raw_urls=bool(args.get("raw_urls", False)),
             time_hints=bool(args.get("time_hints", False)),
+            voice_text_lookup=resources.cached_voice_text,
         )
     if op == "index":
         idx = (
@@ -196,9 +212,25 @@ def dispatch_request(
             embed=bool(args.get("embed", False)),
             embed_limit=int(args["embed_limit"]) if args.get("embed_limit") is not None else None,
             rebuild=bool(args.get("rebuild", False)),
+            voice_text_lookup=resources.cached_voice_text,
         )
         warnings = list(receipt.pop("warnings", []))
         return [receipt], warnings
+    if op == "prune":
+        if profile.name != "owner":
+            raise V2Error("access_denied", "prune requires owner profile", exit_code=2)
+        max_mb = float(args.get("max_mb", 512.0))
+        max_days = float(args.get("days", 30.0))
+        if max_mb < 0 or max_days < 0:
+            raise V2Error("invalid_argument", "prune thresholds must be >= 0", exit_code=2)
+        max_bytes = int(max_mb * 1024 * 1024)
+        return [
+            resources.prune_cas(
+                max_bytes=max_bytes,
+                max_age_days=max_days if max_days > 0 else None,
+                dry_run=bool(args.get("dry_run", False)),
+            )
+        ], []
     raise V2Error("invalid_argument", f"unsupported op: {op}")
 
 
@@ -315,6 +347,8 @@ class StewardService:
         self.search_index = V2SearchIndex(home, config=self.config)
         self.last_refresh_error: str | None = None
         self.last_embed_error: str | None = None
+        self.last_index_error: str | None = None
+        self._last_refresh_check_mono: float = 0.0
         self._config_override = config_override is not None
         self._config_mtime_ns: int | None = None
         if not self._config_override:
@@ -347,7 +381,41 @@ class StewardService:
         with self._refresh_lock:
             result = self.publisher.refresh()
             self.last_refresh_error = None
+            self._last_refresh_check_mono = time.monotonic()
             return result
+
+    def _auto_refresh_seconds(self) -> float:
+        raw = self.config.get("auto_refresh_seconds", 15.0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 15.0
+        return max(0.0, value)
+
+    def _maybe_opportunistic_refresh(self) -> None:
+        if (
+            self.publisher is None
+            or self._stop_event.is_set()
+            or not self.home.manifest_path.is_file()
+        ):
+            return
+        cooldown = self._auto_refresh_seconds()
+        if cooldown <= 0.0 or (time.monotonic() - self._last_refresh_check_mono) < cooldown:
+            return
+        if not self._refresh_lock.acquire(blocking=False):
+            return
+        try:
+            if self._source_lease is None and self.source_root is not None:
+                self._source_lease = _open_optional_source_access(self.config, self.source_root)
+            self.publisher.refresh()
+            self.last_refresh_error = None
+        except V2Error as exc:
+            self.last_refresh_error = exc.code
+        except Exception as exc:
+            self.last_refresh_error = type(exc).__name__
+        finally:
+            self._last_refresh_check_mono = time.monotonic()
+            self._refresh_lock.release()
 
     def _acquire_lock(self) -> None:
         self.home.ensure_private_dirs()
@@ -403,23 +471,36 @@ class StewardService:
         self.search_index.update_config(loaded)
         self._config_mtime_ns = mtime_ns
 
-    def _background_embed_once_safe(self) -> None:
+    def _background_index_once_safe(self) -> None:
         self._maybe_reload_config()
+        if self._stop_event.is_set() or not self.home.manifest_path.is_file():
+            return
         sem = self.config.get("semantic")
         embed_cfg = sem.get("embed") if isinstance(sem, dict) else None
-        if not isinstance(embed_cfg, dict) or not embed_cfg.get("endpoint"):
-            return
-        bg_batch = int(embed_cfg.get("background_batch", 0) or 0)
-        if bg_batch <= 0 or self._stop_event.is_set():
-            return
-        bg_days = int(embed_cfg.get("background_days", 30) or 30)
+        raw_days = embed_cfg.get("background_days", 30) if isinstance(embed_cfg, dict) else 30
+        bg_days = int(raw_days or 30)
         after_ts = int(time.time() - bg_days * 86400) if bg_days > 0 else None
         try:
             self.search_index.sync_windows(
                 self.engine,
                 after_ts=after_ts,
-                embed=True,
-                embed_limit=bg_batch,
+                embed=False,
+                voice_text_lookup=self.resources.cached_voice_text,
+            )
+            self.last_index_error = None
+        except V2Error as exc:
+            self.last_index_error = exc.code
+        except Exception as exc:
+            self.last_index_error = type(exc).__name__
+        if not isinstance(embed_cfg, dict) or not embed_cfg.get("endpoint"):
+            return
+        bg_batch = int(embed_cfg.get("background_batch", 0) or 0)
+        if bg_batch <= 0 or self._stop_event.is_set():
+            return
+        try:
+            self.search_index.embed_missing(
+                after_ts=after_ts,
+                max_windows=bg_batch,
             )
             self.last_embed_error = None
         except V2Error as exc:
@@ -427,10 +508,15 @@ class StewardService:
         except Exception as exc:
             self.last_embed_error = type(exc).__name__
 
+    def _background_embed_once_safe(self) -> None:
+        self._background_index_once_safe()
+
     def _dispatch(self, request: dict[str, Any], conn: socket.socket) -> None:
         self._maybe_reload_config()
         if bool(request.get("refresh", False)):
             self.refresh_snapshot()
+        elif request.get("op") in {"sessions", "read", "search"}:
+            self._maybe_opportunistic_refresh()
         rows, warnings = dispatch_request(
             self.engine,
             self.resources,
@@ -439,6 +525,8 @@ class StewardService:
             broker_online=True,
             search_index=self.search_index,
             last_refresh_error=self.last_refresh_error,
+            last_embed_error=self.last_embed_error,
+            last_index_error=self.last_index_error,
         )
         for warn in warnings:
             _send_frame(conn, {"type": "warning", **warn})
@@ -509,10 +597,10 @@ class StewardService:
     def _refresh_loop(self, *, run_immediately: bool = False) -> None:
         if run_immediately and not self._stop_event.is_set():
             self._refresh_once_safe()
-            self._background_embed_once_safe()
+            self._background_index_once_safe()
         while not self._stop_event.wait(self.interval_seconds):
             self._refresh_once_safe()
-            self._background_embed_once_safe()
+            self._background_index_once_safe()
 
     def start(
         self,

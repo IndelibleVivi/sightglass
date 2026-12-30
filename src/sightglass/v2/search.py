@@ -306,7 +306,12 @@ class DialogueWindow:
     msg_texts: tuple[str, ...]
 
 
-def _render_message_line(rec: RawMessageRecord, tz_name: str) -> str:
+def _render_message_line(
+    rec: RawMessageRecord,
+    tz_name: str,
+    *,
+    voice_text_lookup: Callable[[str], str | None] | None = None,
+) -> str:
     parsed = parse_v2_message(
         chat_username=rec.chat_username,
         is_group=rec.is_group,
@@ -321,6 +326,10 @@ def _render_message_line(rec: RawMessageRecord, tz_name: str) -> str:
         parts.append("[call]")
     if parsed.text:
         parts.append(" ".join(parsed.text.split()))
+    if parsed.kind == "voice" and voice_text_lookup is not None:
+        vtxt = voice_text_lookup(rec.msg_id)
+        if vtxt and vtxt.strip():
+            parts.append(" ".join(vtxt.split()))
     if parsed.link:
         host = parsed.link.get("display_url") or parsed.link.get("host") or ""
         desc = parsed.link.get("description") or ""
@@ -353,6 +362,7 @@ def slice_conversation_windows(
     *,
     tz_name: str,
     shard_generation: str,
+    voice_text_lookup: Callable[[str], str | None] | None = None,
 ) -> list[DialogueWindow]:
     """Slice chronological messages into overlapping dialogue-cluster windows."""
     if not records:
@@ -387,7 +397,7 @@ def slice_conversation_windows(
         )
 
     for rec in records:
-        line = _render_message_line(rec, tz_name)
+        line = _render_message_line(rec, tz_name, voice_text_lookup=voice_text_lookup)
         if not line:
             continue
         if buf and (rec.create_time - buf[-1][0].create_time > WINDOW_GAP_SECONDS):
@@ -617,6 +627,25 @@ class V2SearchIndex:
             for r in conn.execute("SELECT key, value FROM meta").fetchall()
         }
 
+    def _consume_dirty_chats(self) -> set[str]:
+        path = self.home.cas_dir / "transcripts" / ".dirty_chats.json"
+        if not path.is_file() or path.is_symlink():
+            return set()
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            dirty = (
+                {str(x) for x in loaded if isinstance(x, str) and x}
+                if isinstance(loaded, list)
+                else set()
+            )
+        except (OSError, ValueError):
+            dirty = set()
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return dirty
+
     def sync_windows(
         self,
         engine: V2Engine,
@@ -626,6 +655,7 @@ class V2SearchIndex:
         embed: bool = False,
         embed_limit: int | None = None,
         rebuild: bool = False,
+        voice_text_lookup: Callable[[str], str | None] | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         if embed and not self._has_encoder(self._policy):
@@ -638,6 +668,7 @@ class V2SearchIndex:
         new_windows = 0
 
         with self._sync_lock:
+            dirty_chats = self._consume_dirty_chats()
             conn = self._connect()
             try:
                 if rebuild:
@@ -654,6 +685,7 @@ class V2SearchIndex:
 
                 skip_scan = (
                     not rebuild
+                    and not dirty_chats
                     and chats is None
                     and meta.get("last_sync_gen") == gen
                     and "last_sync_after_ts" in meta
@@ -661,10 +693,17 @@ class V2SearchIndex:
                 )
                 if not skip_scan:
                     for entry in entries:
-                        if chats and entry.username not in chats and entry.chat_id not in chats:
+                        is_dirty = entry.chat_id in dirty_chats
+                        if (
+                            chats
+                            and not is_dirty
+                            and entry.username not in chats
+                            and entry.chat_id not in chats
+                        ):
                             continue
                         if (
-                            entry.last_timestamp > 0
+                            not is_dirty
+                            and entry.last_timestamp > 0
                             and target_after > 0
                             and entry.last_timestamp < target_after
                         ):
@@ -679,14 +718,19 @@ class V2SearchIndex:
                             (entry.chat_id,),
                         ).fetchone()
                         if (
-                            prev is not None
+                            not is_dirty
+                            and prev is not None
                             and prev["shard_sig"] == shard_sig
                             and int(prev["indexed_after_ts"]) <= target_after
                         ):
                             continue
                         replace_from_ts = target_after
                         anchor_start_msg_id: str | None = None
-                        if prev is not None and int(prev["indexed_after_ts"]) <= target_after:
+                        if (
+                            not is_dirty
+                            and prev is not None
+                            and int(prev["indexed_after_ts"]) <= target_after
+                        ):
                             last_win = conn.execute(
                                 "SELECT start_ts, start_msg_id FROM windows "
                                 "WHERE chat_id = ? ORDER BY end_ts DESC, window_row DESC LIMIT 1",
@@ -695,9 +739,14 @@ class V2SearchIndex:
                             if last_win is not None:
                                 replace_from_ts = max(target_after, int(last_win["start_ts"]))
                                 anchor_start_msg_id = str(last_win["start_msg_id"])
+                        effective_after = (
+                            min(target_after, int(prev["indexed_after_ts"]))
+                            if (is_dirty and prev is not None)
+                            else replace_from_ts
+                        )
                         recs = engine.read_records_range(
                             entry,
-                            after_ts=replace_from_ts if replace_from_ts > 0 else None,
+                            after_ts=effective_after if effective_after > 0 else None,
                             limit=MAX_MESSAGES_PER_CHAT_SYNC,
                             desc=True,
                         )
@@ -724,6 +773,7 @@ class V2SearchIndex:
                             recs,
                             tz_name=engine.timezone,
                             shard_generation=gen,
+                            voice_text_lookup=voice_text_lookup,
                         )
                         new_ids = {w.window_id for w in windows}
                         cleanup_from_ts = (
@@ -733,7 +783,7 @@ class V2SearchIndex:
                                 and len(recs) >= MAX_MESSAGES_PER_CHAT_SYNC
                                 and recs
                             )
-                            else replace_from_ts
+                            else effective_after
                         )
                         stale_rows = conn.execute(
                             "SELECT window_row, window_id FROM windows "
@@ -747,10 +797,31 @@ class V2SearchIndex:
                                 conn.execute("DELETE FROM windows WHERE window_row = ?", (wrow,))
                         for win in windows:
                             existing = conn.execute(
-                                "SELECT window_row FROM windows WHERE window_id = ?",
+                                "SELECT window_row, rendered_text FROM windows WHERE window_id = ?",
                                 (win.window_id,),
                             ).fetchone()
                             if existing is not None:
+                                if is_dirty and str(existing["rendered_text"]) != win.rendered_text:
+                                    wrow = int(existing["window_row"])
+                                    msg_meta = json.dumps(
+                                        {"ids": list(win.msg_ids), "lines": list(win.msg_texts)},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                                    conn.execute(
+                                        "UPDATE windows SET rendered_text = ?, messages_json = ?, "
+                                        "vec_slot = -1 WHERE window_row = ?",
+                                        (win.rendered_text, msg_meta, wrow),
+                                    )
+                                    conn.execute("DELETE FROM windows_fts WHERE rowid = ?", (wrow,))
+                                    fts_text = " ".join(
+                                        tokenize_for_fts(f"{win.chat_name} {win.rendered_text}")
+                                    )
+                                    conn.execute(
+                                        "INSERT INTO windows_fts(rowid, tokens) VALUES (?, ?)",
+                                        (wrow, fts_text),
+                                    )
+                                    new_windows += 1
                                 continue
                             msg_meta = json.dumps(
                                 {"ids": list(win.msg_ids), "lines": list(win.msg_texts)},
@@ -800,7 +871,7 @@ class V2SearchIndex:
                                 ),
                                 updated_at = excluded.updated_at
                             """,
-                            (entry.chat_id, shard_sig, target_after, now_iso),
+                            (entry.chat_id, shard_sig, effective_after, now_iso),
                         )
                         synced_chats += 1
 
@@ -1267,6 +1338,7 @@ class V2SearchIndex:
         raw_urls: bool = False,
         time_hints: bool = False,
         auto_sync: bool = True,
+        voice_text_lookup: Callable[[str], str | None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         q_text = str(query or "").strip()
         if not q_text:
@@ -1288,7 +1360,12 @@ class V2SearchIndex:
 
         warnings: list[dict[str, Any]] = []
         if auto_sync:
-            sync_info = self.sync_windows(engine, after_ts=after_ts, chats=chat_filter)
+            sync_info = self.sync_windows(
+                engine,
+                after_ts=after_ts,
+                chats=chat_filter,
+                voice_text_lookup=voice_text_lookup,
+            )
             warnings.extend(sync_info.get("warnings") or [])
 
         policy = self._policy
@@ -1479,6 +1556,13 @@ class V2SearchIndex:
                         )
                     except V2Error:
                         hydrated = []
+                    if voice_text_lookup is not None:
+                        for item in hydrated:
+                            if item.get("kind") == "voice" and item.get("msg_id"):
+                                vtxt = voice_text_lookup(str(item["msg_id"]))
+                                if vtxt is not None:
+                                    item["text"] = vtxt
+                                    item["derived"] = True
                 results.append(
                     {
                         "chat_id": str(row["chat_id"]),

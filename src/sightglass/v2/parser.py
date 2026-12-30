@@ -17,6 +17,7 @@ from .url_redaction import redact_text_urls, redact_url
 _MAX_XML_BYTES = 512 * 1024
 _MAX_RECORDITEM_BYTES = 256 * 1024
 _MAX_FORWARDED_ITEMS = 8
+_MAX_FULL_FORWARDED_ITEMS = 64
 _MAX_LABEL_CHARS = 120
 _MAX_TEXT_CHARS = 240
 _MAX_LINK_CHARS = 300
@@ -134,6 +135,24 @@ def _notice_text(root: ET.Element) -> str:
     return re.sub(r"\$([^$\s]+)\$", lambda m: names.get(m[1], "[成员]"), template, count=64)
 
 
+def _location_text(root: ET.Element) -> str:
+    node = root if root.tag == "location" else root.find(".//location")
+    if node is None:
+        return ""
+    parts: list[str] = []
+    for attr in ("poiname", "label"):
+        val = _bounded(node.attrib.get(attr), _MAX_LINK_CHARS)
+        if val and val != "[位置]" and val not in parts:
+            parts.append(val)
+    return " · ".join(parts)
+
+
+def _finder_fields(root: ET.Element) -> tuple[str | None, str | None]:
+    nick = _bounded(root.findtext(".//finderFeed/nickname"), _MAX_LABEL_CHARS)
+    desc = _bounded(root.findtext(".//finderFeed/desc"), _MAX_LINK_CHARS)
+    return nick, desc
+
+
 def _native_text(content: str, *, system: bool = False, child: ET.Element | None = None) -> str:
     """Read display fields only. A broken native envelope must never fall back to its XML."""
     if child is None:
@@ -166,9 +185,17 @@ def _native_text(content: str, *, system: bool = False, child: ET.Element | None
                 if element.tag in _MEDIA_LABELS or element.tag == "appmsg":
                     child = element
                     break
+        if child.tag == "location":
+            return _location_text(child) or "[location]"
         if child.tag != "appmsg":
             return _MEDIA_LABELS.get(child.tag, fallback)
-        text = child.findtext("title") or fallback
+        text = child.findtext("title") or ""
+        if not text.strip():
+            nick, desc = _finder_fields(child)
+            if nick and desc:
+                text = f"{nick}: {desc}"
+            else:
+                text = desc or nick or fallback
     return fallback if _NATIVE_ROOT.search(text) else text.strip() or fallback
 
 
@@ -224,7 +251,11 @@ def _recordinfo_element(root: ET.Element) -> ET.Element | None:
 
 
 def _forwarded_items(
-    root: ET.Element, *, title: str | None, raw_urls: bool
+    root: ET.Element,
+    *,
+    title: str | None,
+    raw_urls: bool,
+    max_items: int = _MAX_FORWARDED_ITEMS,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     record = _recordinfo_element(root)
     if record is None:
@@ -237,9 +268,10 @@ def _forwarded_items(
         }
     datalist = record.find(".//datalist")
     total_count = _parse_int(datalist.attrib.get("count") if datalist is not None else None) or 0
+    cap = max(1, int(max_items))
     items: list[dict[str, Any]] = []
     for dataitem in record.findall(".//dataitem"):
-        if len(items) >= _MAX_FORWARDED_ITEMS:
+        if len(items) >= cap:
             break
         sender = _bounded(dataitem.findtext("sourcename"), _MAX_LABEL_CHARS)
         sent_at = _bounded(dataitem.findtext("sourcetime"), _MAX_LABEL_CHARS)
@@ -361,6 +393,7 @@ def parse_v2_message(
     raw_content: Any,
     content_type: Any,
     raw_urls: bool,
+    max_forwarded_items: int = _MAX_FORWARDED_ITEMS,
 ) -> ParsedV2Message:
     decoded = decode_message_content(raw_content, content_type)
     content = _strip_group_prefix(decoded, sender_id, is_group)
@@ -417,6 +450,34 @@ def parse_v2_message(
             resources=[ResourceSpec(index=0, kind="sticker", declared_hash=_xml_md5(root))],
         )
 
+    if msg_type == 48:
+        root = _parse_xml_safe(content)
+        loc = _location_text(root) if root is not None else ""
+        if not raw_urls and loc:
+            loc = redact_text_urls(loc)
+        return ParsedV2Message(kind="location", text=loc)
+
+    if msg_type in {42, 66}:
+        root = _parse_xml_safe(content)
+        card_node = root if (root is not None and root.tag == "msg") else None
+        if card_node is None and root is not None:
+            card_node = root.find(".//msg") or root
+        nick = (
+            _bounded(card_node.attrib.get("nickname"), _MAX_LABEL_CHARS)
+            if card_node is not None
+            else None
+        )
+        alias = (
+            _bounded(card_node.attrib.get("alias"), _MAX_LABEL_CHARS)
+            if card_node is not None
+            else None
+        )
+        if nick and alias and nick != alias:
+            card_text = f"{nick} ({alias})"
+        else:
+            card_text = nick or alias or ""
+        return ParsedV2Message(kind="contact_card", text=card_text)
+
     if msg_type == 50:
         # Call records. The bubble text is WeChat's own outcome line, such as a duration,
         # a cancellation or a decline; the message sender is the caller.
@@ -462,7 +523,9 @@ def parse_v2_message(
                 },
             )
         if app_type == 19:
-            items, meta = _forwarded_items(root, title=title, raw_urls=raw_urls)
+            items, meta = _forwarded_items(
+                root, title=title, raw_urls=raw_urls, max_items=max_forwarded_items
+            )
             text = _bounded(title, _MAX_LINK_CHARS) or ""
             if not raw_urls:
                 text = redact_text_urls(text)
@@ -472,16 +535,46 @@ def parse_v2_message(
                 forwarded_items=items,
                 forwarded_meta=meta,
             )
-        if app_type in {4, 5, 33, 36, 51}:
+        if app_type == 24 and _recordinfo_element(root) is not None:
+            items, meta = _forwarded_items(
+                root, title=title, raw_urls=raw_urls, max_items=max_forwarded_items
+            )
+            note_title = _bounded(title, _MAX_LINK_CHARS)
+            if not note_title:
+                joined = " / ".join(str(item.get("text") or "") for item in items[:3])
+                note_title = _bounded(joined, _MAX_LINK_CHARS) or ""
+            if not raw_urls:
+                note_title = redact_text_urls(note_title)
+            return ParsedV2Message(
+                kind="note",
+                text=note_title,
+                forwarded_items=items,
+                forwarded_meta=meta,
+            )
+        if app_type in {3, 4, 5, 33, 36, 51, 76, 92}:
             kind = "mini_program" if app_type in {33, 36} else "link"
+            finder_nick, finder_desc = (
+                _finder_fields(root)
+                if (app_type == 51 or root.find(".//finderFeed") is not None)
+                else (None, None)
+            )
+            resolved_title = _bounded(title, _MAX_LINK_CHARS)
+            if not resolved_title:
+                if finder_nick and finder_desc:
+                    resolved_title = f"{finder_nick}: {finder_desc}"
+                else:
+                    resolved_title = finder_desc or finder_nick
+            resolved_desc = _bounded(description, _MAX_LINK_CHARS) or finder_desc
+            resolved_source = _bounded(source_name, _MAX_LABEL_CHARS) or finder_nick
             info = redact_url(url or "")
             link_obj: dict[str, Any] = {
-                "title": _bounded(title, _MAX_LINK_CHARS),
-                "description": _bounded(
-                    description if raw_urls or not description else redact_text_urls(description),
-                    _MAX_LINK_CHARS,
+                "title": resolved_title,
+                "description": (
+                    resolved_desc
+                    if raw_urls or not resolved_desc
+                    else redact_text_urls(resolved_desc)
                 ),
-                "source_name": _bounded(source_name, _MAX_LABEL_CHARS),
+                "source_name": resolved_source,
                 "scheme": info["scheme"],
                 "host": info["host"],
                 "path": info["path"],
@@ -489,11 +582,11 @@ def parse_v2_message(
             }
             if raw_urls and url:
                 link_obj["url"] = url
-            text = title or ""
+            text = resolved_title or ""
             if not raw_urls:
                 text = redact_text_urls(text)
             return ParsedV2Message(kind=kind, text=text, link=link_obj)
-        if app_type == 6:
+        if app_type in {6, 74}:
             filename = _safe_basename(title)
             ext = (root.findtext(".//appmsg/appattach/fileext") or "").strip().lstrip(
                 "."
@@ -514,6 +607,60 @@ def parse_v2_message(
                     )
                 ],
             )
+        if app_type == 2000:
+            parts: list[str] = []
+            for raw_part in (
+                root.findtext(".//wcpayinfo/feedesc"),
+                root.findtext(".//wcpayinfo/pay_memo"),
+                title,
+            ):
+                val = _bounded(raw_part, _MAX_LABEL_CHARS)
+                if val and val not in parts:
+                    parts.append(val)
+            text = " · ".join(parts)
+            if not raw_urls and text:
+                text = redact_text_urls(text)
+            return ParsedV2Message(kind="transfer", text=text)
+        if app_type in {2001, 2002}:
+            text = ""
+            for raw_part in (
+                root.findtext(".//wcpayinfo/sendertitle"),
+                root.findtext(".//wcpayinfo/receivertitle"),
+                title,
+            ):
+                val = _bounded(raw_part, _MAX_LABEL_CHARS)
+                if val:
+                    text = val
+                    break
+            if not raw_urls and text:
+                text = redact_text_urls(text)
+            return ParsedV2Message(kind="red_packet", text=text)
+        if app_type == 62:
+            raw_pat = (
+                root.findtext(".//patmsg/records/record/templatestr")
+                or root.findtext(".//patmsg/template")
+                or title
+            )
+            text = _bounded(raw_pat, _MAX_TEXT_CHARS) or "[拍一拍]"
+            if _NATIVE_ROOT.search(text):
+                text = "[拍一拍]"
+            if not raw_urls:
+                text = redact_text_urls(text)
+            return ParsedV2Message(kind="system", text=text)
+        safe_title = _bounded(title, _MAX_LINK_CHARS)
+        if safe_title and _NATIVE_ROOT.search(safe_title):
+            safe_title = None
+        safe_desc = _bounded(description, _MAX_LINK_CHARS)
+        if safe_desc and _NATIVE_ROOT.search(safe_desc):
+            safe_desc = None
+        if safe_title or safe_desc:
+            if safe_title and safe_desc and safe_desc != safe_title:
+                fallback_text = f"{safe_title} — {safe_desc}"
+            else:
+                fallback_text = safe_title or safe_desc or ""
+            if not raw_urls:
+                fallback_text = redact_text_urls(fallback_text)
+            return ParsedV2Message(kind="app", text=fallback_text)
         return ParsedV2Message(kind="unknown", text="[暂不支持的消息类型]")
 
     simple = _SIMPLE_KINDS.get(msg_type)

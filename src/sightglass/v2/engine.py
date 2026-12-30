@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from sightglass.source.macos_wechat.image_index import _read_varint
 from sightglass.source.macos_wechat.keys import PAGE_SIZE, verify_page1
 
 from .config import CallerProfile, KeyStore, V2Home, atomic_write_private
@@ -40,6 +41,7 @@ from .ids import (
     unnamed_group_label,
 )
 from .parser import (
+    _MAX_FULL_FORWARDED_ITEMS,
     base_message_type,
     decode_message_content,
     msg_table_name,
@@ -67,6 +69,114 @@ _REQUIRED_MSG_COLS = frozenset(
     }
 )
 _SYSTEM_TYPES = frozenset({10000, 10002})
+_MAX_ROOM_DATA_BYTES = 1024 * 1024
+_MAX_ROOM_MEMBERS = 4096
+
+
+def _clean_room_member_username(raw: bytes) -> str | None:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text or len(text) > 128 or any(ch in text for ch in ("\x00", "\n", "\r")):
+        return None
+    return text
+
+
+def _parse_room_member(node: bytes) -> tuple[str, str] | None:
+    username: str | None = None
+    display_name = ""
+    offset = 0
+    while offset < len(node):
+        key = _read_varint(node, offset)
+        if key is None:
+            return None
+        raw_key, offset = key
+        field_num = raw_key >> 3
+        wire_type = raw_key & 0x07
+        if field_num == 0:
+            return None
+        if wire_type == 0:
+            val = _read_varint(node, offset)
+            if val is None:
+                return None
+            _, offset = val
+        elif wire_type == 1:
+            offset += 8
+        elif wire_type == 2:
+            length_info = _read_varint(node, offset)
+            if length_info is None:
+                return None
+            length, offset = length_info
+            end = offset + length
+            if length < 0 or end > len(node):
+                return None
+            chunk = node[offset:end]
+            if field_num == 1:
+                username = _clean_room_member_username(chunk)
+            elif field_num == 2:
+                try:
+                    display_name = " ".join(chunk.decode("utf-8").split())[:120]
+                except UnicodeDecodeError:
+                    display_name = ""
+            offset = end
+        elif wire_type == 5:
+            offset += 4
+        else:
+            return None
+        if offset > len(node):
+            return None
+    if username and display_name:
+        return username, display_name
+    return None
+
+
+def _parse_room_data_blob(payload: Any) -> dict[str, str]:
+    """Bounded zero-dependency protobuf reader for WeChat chat_room.ext_buffer / RoomData."""
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    if not isinstance(payload, bytes) or not payload or len(payload) > _MAX_ROOM_DATA_BYTES:
+        return {}
+    cards: dict[str, str] = {}
+    offset = 0
+    seen = 0
+    while offset < len(payload) and seen < _MAX_ROOM_MEMBERS:
+        key = _read_varint(payload, offset)
+        if key is None:
+            break
+        raw_key, offset = key
+        field_num = raw_key >> 3
+        wire_type = raw_key & 0x07
+        if field_num == 0:
+            break
+        if wire_type == 0:
+            val = _read_varint(payload, offset)
+            if val is None:
+                break
+            _, offset = val
+        elif wire_type == 1:
+            offset += 8
+        elif wire_type == 2:
+            length_info = _read_varint(payload, offset)
+            if length_info is None:
+                break
+            length, offset = length_info
+            end = offset + length
+            if length < 0 or end > len(payload):
+                break
+            if field_num == 1:
+                seen += 1
+                parsed = _parse_room_member(payload[offset:end])
+                if parsed is not None:
+                    cards[parsed[0]] = parsed[1]
+            offset = end
+        elif wire_type == 5:
+            offset += 4
+        else:
+            break
+        if offset > len(payload):
+            break
+    return cards
 
 
 @dataclass(frozen=True)
@@ -134,6 +244,8 @@ class V2Engine:
         self._cached_conns: dict[str, Any] = {}
         self._cached_verify: tuple[list[str], list[dict[str, str]]] | None = None
         self._cached_contacts: dict[str, tuple[str, str]] | None = None
+        self._cached_strangers: dict[str, str] | None = None
+        self._cached_room_cards: dict[str, dict[str, str]] | None = None
         self._cached_sessions: dict[str, tuple[int, int]] | None = None
         self._cached_shard_meta: dict[
             str, tuple[frozenset[str], dict[int, str], frozenset[str]]
@@ -199,6 +311,8 @@ class V2Engine:
         self._cached_conns.clear()
         self._cached_verify = None
         self._cached_contacts = None
+        self._cached_strangers = None
+        self._cached_room_cards = None
         self._cached_sessions = None
         self._cached_shard_meta.clear()
         self._cached_table_cols.clear()
@@ -572,6 +686,8 @@ class V2Engine:
         diagnostic: bool = False,
         broker_online: bool = False,
         last_refresh_error: str | None = None,
+        last_embed_error: str | None = None,
+        last_index_error: str | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         manifest = self._manifest()
         verified, unreadable = self.verify_shards()
@@ -612,6 +728,10 @@ class V2Engine:
             row["mode"] = "broker" if self.cache_connections else "direct_snapshot"
             if last_refresh_error is not None:
                 row["last_refresh_error"] = last_refresh_error
+            if last_embed_error is not None:
+                row["last_embed_error"] = last_embed_error
+            if last_index_error is not None:
+                row["last_index_error"] = last_index_error
         return row, self._warnings_for_unreadable(unreadable)
 
     def _contacts_map(self) -> dict[str, tuple[str, str]]:
@@ -628,6 +748,83 @@ class V2Engine:
                 result[username] = (str(row["nick_name"] or ""), str(row["remark"] or ""))
         with self._lock:
             self._cached_contacts = result
+        return result
+
+    def _strangers_map(self) -> dict[str, str]:
+        self._manifest()
+        with self._lock:
+            if self._cached_strangers is not None:
+                return self._cached_strangers
+        result: dict[str, str] = {}
+        try:
+            with self.open_shard("contact/contact.db") as conn:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stranger'"
+                ).fetchone()
+                if has_tbl is not None:
+                    cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(stranger)").fetchall()
+                    }
+                    if {"username", "nick_name"}.issubset(cols):
+                        for row in conn.execute(
+                            "SELECT username, nick_name FROM stranger "
+                            "WHERE username IS NOT NULL AND nick_name IS NOT NULL"
+                        ).fetchall():
+                            uname = str(row["username"] or "")
+                            nick = str(row["nick_name"] or "").strip()
+                            if uname and nick:
+                                result[uname] = nick
+        except (V2Error, Exception):
+            result = {}
+        with self._lock:
+            self._cached_strangers = result
+        return result
+
+    def _room_cards_map(self) -> dict[str, dict[str, str]]:
+        self._manifest()
+        with self._lock:
+            if self._cached_room_cards is not None:
+                return self._cached_room_cards
+        result: dict[str, dict[str, str]] = {}
+        try:
+            with self.open_shard("contact/contact.db") as conn:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                room_tbl: str | None = None
+                user_col: str | None = None
+                blob_col: str | None = None
+                for cand_tbl, cand_user, cand_blob in (
+                    ("chat_room", "username", "ext_buffer"),
+                    ("ChatRoom", "ChatRoomName", "RoomData"),
+                ):
+                    if cand_tbl not in tables:
+                        continue
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute(f"PRAGMA table_info([{cand_tbl}])").fetchall()
+                    }
+                    if {cand_user, cand_blob}.issubset(cols):
+                        room_tbl, user_col, blob_col = cand_tbl, cand_user, cand_blob
+                        break
+                if room_tbl and user_col and blob_col:
+                    for row in conn.execute(
+                        f"SELECT [{user_col}], [{blob_col}] FROM [{room_tbl}] "
+                        f"WHERE [{user_col}] IS NOT NULL AND [{blob_col}] IS NOT NULL"
+                    ).fetchall():
+                        room_id = str(row[0] or "")
+                        if not room_id:
+                            continue
+                        parsed = _parse_room_data_blob(row[1])
+                        if parsed:
+                            result[room_id] = parsed
+        except (V2Error, Exception):
+            result = {}
+        with self._lock:
+            self._cached_room_cards = result
         return result
 
     def _sessions_map(self) -> dict[str, tuple[int, int]]:
@@ -819,7 +1016,14 @@ class V2Engine:
             raw_urls=False,
         )
         summary = parsed.text if parsed.text else f"[{parsed.kind}]"
-        return best_ts, redact_text_urls(" ".join(summary.split()))[:160]
+        cleaned = redact_text_urls(" ".join(summary.split()))
+        if (
+            entry.kind == "group"
+            and best_rec.sender_id not in {"system", "unresolved", ""}
+            and best_rec.sender_name
+        ):
+            cleaned = f"{best_rec.sender_name}: {cleaned}"
+        return best_ts, cleaned[:160]
 
     def sessions(
         self,
@@ -827,19 +1031,35 @@ class V2Engine:
         *,
         limit: int = 20,
         kind: str = "all",
+        unread_only: bool = False,
+        hours: float | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if kind not in {"all", "direct", "group"}:
             raise V2Error("invalid_argument", f"invalid session kind: {kind}")
+        cutoff: int | None = None
+        if hours is not None:
+            if hours <= 0:
+                raise V2Error("invalid_argument", "hours must be > 0")
+            cutoff = int(time.time() - hours * 3600)
         bounded = profile.clamp_limit(limit)
         entries, warnings = self._catalog(profile)
         filtered = [e for e in entries if kind == "all" or e.kind == kind]
-        active = [e for e in filtered if e.last_timestamp > 0]
-        inactive = [e for e in filtered if e.last_timestamp <= 0]
-        selected = active[: bounded + 5] + inactive[: max(0, bounded - len(active))]
+        if unread_only:
+            filtered = [e for e in filtered if e.unread_count > 0]
+        if cutoff is not None:
+            selected = [
+                e for e in filtered if e.last_timestamp >= cutoff - 86400 or e.unread_count > 0
+            ]
+        else:
+            active = [e for e in filtered if e.last_timestamp > 0]
+            inactive = [e for e in filtered if e.last_timestamp <= 0]
+            selected = active[: bounded + 5] + inactive[: max(0, bounded - len(active))]
         contacts = self._contacts_map()
         rows: list[dict[str, Any]] = []
         for entry in selected:
             ts, summary = self._latest_summary(entry, contacts)
+            if cutoff is not None and ts < cutoff:
+                continue
             rows.append(
                 {
                     "chat_id": entry.chat_id,
@@ -953,6 +1173,26 @@ class V2Engine:
                     ]
                 },
             )
+        sub = [
+            e
+            for e in entries
+            if folded in e.name.casefold()
+            or folded in e.remark.casefold()
+            or folded in e.nickname.casefold()
+        ]
+        if len(sub) == 1:
+            return sub[0], warnings
+        if len(sub) > 1:
+            raise V2Error(
+                "chat_ambiguous",
+                f"multiple conversations match '{needle}'; use chat_id or raw_id",
+                details={
+                    "candidates": [
+                        {"chat_id": e.chat_id, "raw_id": e.username, "name": e.name, "kind": e.kind}
+                        for e in sub
+                    ]
+                },
+            )
         unreadable_msg = [u for u in warnings if u.get("warning") == "unreadable_shards"]
         if unreadable_msg:
             all_unreadable = unreadable_msg[0].get("shards", [])
@@ -964,6 +1204,18 @@ class V2Engine:
                     details={"unreadable_shards": all_unreadable},
                 )
         raise V2Error("chat_not_found", f"conversation not found: {needle}")
+
+    @staticmethod
+    def _group_member_display(
+        member_id: str,
+        contacts: dict[str, tuple[str, str]],
+        strangers: dict[str, str],
+        room_cards: dict[str, str],
+    ) -> str:
+        nick, rem = contacts.get(member_id, ("", ""))
+        card = room_cards.get(member_id, "")
+        stranger_nick = strangers.get(member_id, "")
+        return rem or card or nick or stranger_nick or member_id
 
     def _attribute_sender(
         self,
@@ -977,16 +1229,22 @@ class V2Engine:
         mapped_sender: str | None,
         has_name2id: bool,
         contacts: dict[str, tuple[str, str]],
+        strangers: dict[str, str] | None = None,
+        room_cards: dict[str, str] | None = None,
     ) -> tuple[str, str]:
         msg_type = base_message_type(local_type)
         if msg_type in _SYSTEM_TYPES:
             return "system", "系统消息"
 
+        strangers_map = strangers or {}
+        cards_map = room_cards or {}
+
         if entry.kind == "direct":
             # v6.r2 rule: exact same-shard peer Name2Id mapping outranks status=3.
             if mapped_sender == entry.username:
                 nick, rem = contacts.get(entry.username, ("", ""))
-                return entry.username, rem or nick or entry.name
+                stranger_nick = strangers_map.get(entry.username, "")
+                return entry.username, rem or nick or stranger_nick or entry.name
             has_sender_evidence = bool(
                 mapped_sender or (real_sender_id is not None and real_sender_id != 0)
             )
@@ -998,7 +1256,8 @@ class V2Engine:
                 return "self", "我"
             if status in {0, 1}:
                 nick, rem = contacts.get(entry.username, ("", ""))
-                return entry.username, rem or nick or entry.name
+                stranger_nick = strangers_map.get(entry.username, "")
+                return entry.username, rem or nick or stranger_nick or entry.name
             return "unresolved", "未核实发送方"
 
         # Group chat attribution.
@@ -1006,13 +1265,15 @@ class V2Engine:
         prefix = decoded.split(":\n", 1)[0] if ":\n" in decoded else None
         if has_name2id:
             if prefix and mapped_sender == prefix:
-                nick, rem = contacts.get(prefix, ("", ""))
-                return prefix, rem or nick or prefix
+                return prefix, self._group_member_display(
+                    prefix, contacts, strangers_map, cards_map
+                )
             if prefix:
                 return "unresolved", "未核实成员"
             if mapped_sender and mapped_sender != entry.username and status in {0, 1}:
-                nick, rem = contacts.get(mapped_sender, ("", ""))
-                return mapped_sender, rem or nick or mapped_sender
+                return mapped_sender, self._group_member_display(
+                    mapped_sender, contacts, strangers_map, cards_map
+                )
             if self.self_wxid and mapped_sender == self.self_wxid:
                 return "self", "我"
             if (
@@ -1022,9 +1283,8 @@ class V2Engine:
             ):
                 return "self", "我"
             return "unresolved", "未核实成员"
-        if prefix and prefix in contacts:
-            nick, rem = contacts[prefix]
-            return prefix, rem or nick or prefix
+        if prefix and (prefix in contacts or prefix in strangers_map or prefix in cards_map):
+            return prefix, self._group_member_display(prefix, contacts, strangers_map, cards_map)
         if not prefix and status in {2, 3}:
             return "self", "我"
         return "unresolved", "未核实成员"
@@ -1116,6 +1376,8 @@ class V2Engine:
         )
         with self.open_shard(shard) as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
+        strangers = self._strangers_map()
+        room_cards = self._room_cards_map().get(entry.username, {}) if entry.kind == "group" else {}
         out: list[RawMessageRecord] = []
         for row in rows:
             raw_sender = int(row["real_sender_id"]) if row["real_sender_id"] is not None else None
@@ -1138,6 +1400,8 @@ class V2Engine:
                 mapped_sender=mapped,
                 has_name2id=has_name2id,
                 contacts=contacts,
+                strangers=strangers,
+                room_cards=room_cards,
             )
             server_id = int(row["server_id"] or 0)
             local_id = int(row["local_id"] or 0)
@@ -1207,6 +1471,7 @@ class V2Engine:
             raw_content=rec.raw_content,
             content_type=rec.content_type,
             raw_urls=raw_urls,
+            max_forwarded_items=_MAX_FULL_FORWARDED_ITEMS,
         )
         row: dict[str, Any] = {
             "time": format_timestamp(rec.create_time, self.timezone),

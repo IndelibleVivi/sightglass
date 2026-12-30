@@ -56,18 +56,19 @@ Stdout emits strict UTF-8 JSONL (zero rows and exit `0` when nothing matches). E
 | Command | Purpose & key flags |
 | --- | --- |
 | `sightglass status` | Snapshot freshness, verified/unreadable shards, diagnostic WeChat bundle version, broker state, CAS size, and index coverage (`--diagnostic`) |
-| `sightglass sessions` | Recent active direct and group chats (`--limit 20`, `--kind all\|direct\|group`, `--refresh`) |
+| `sightglass sessions` | Recent active direct and group chats with group sender prefixes (`--limit 20`, `--kind all\|direct\|group`, `--unread`, `--hours H`, `--refresh`) |
 | `sightglass contacts` | Search contacts by remark, nickname, or native ID without merging homonyms (`--query Q`) |
 | `sightglass groups` | Search group chats by remark, title, or `@chatroom` ID (`--query Q`) |
-| `sightglass read <chat>` | Chronological messages with `v6.r2` `Name2Id` attribution, replies, bounded forwarded `<recordinfo>`, and attachments (`--limit`, `--hours`, `--around`, `--after`, `--before`, `--context 20`, `--speaker`, `--raw-urls`, `--refresh`) |
-| `sightglass search <query...>` | Dialogue-window search, defaulting to `--scope all` so direct chats are never dropped (`--chats`, `--days 30`, `--after`, `--before`, `--mode auto\|lexical\|hybrid\|semantic`, `--rerank`, `--window 3`, `--limit 30`, `--raw-urls`) |
-| `sightglass resource <msg_id>` | Private SHA-256 CAS lookup, V2 `.dat` image decode, PDF/GB18030 text extraction, macOS `SpeechAnalyzer` SILK transcription, read-only `--stage-dir DIR` (`0400`) delivery, and base64 `--inline` previews (`--index 0`, `--view meta\|path\|text\|preview`) |
-| `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90`, `--after`, `--chats`, `--embed`, `--embed-limit N`, `--rebuild`) |
-| `sightglass steward` | Run the resident APFS snapshot publisher and `query.sock` broker (`--source-root`, `--keys-file`, `--interval 300`, `--once`) |
+| `sightglass read <chat>` | Chronological messages with `v6.r2` `Name2Id` attribution, group member cards, replies, 64-item full forwarded `<recordinfo>`, daily WeChat app/pay/location/Channels types, cached voice transcripts, and attachments (`--limit`, `--hours`, `--around`, `--after`, `--before`, `--context 20`, `--speaker`, `--transcribe`, `--raw-urls`, `--refresh`) |
+| `sightglass search <query...>` | Dialogue-window search, defaulting to `--scope all` so direct chats are never dropped (`--chats`, `--days 30` with `0` for all history, `--after`, `--before`, `--mode auto\|lexical\|hybrid\|semantic`, `--rerank`, `--window 3`, `--limit 30`, `--raw-urls`) |
+| `sightglass resource <msg_id>` | Private SHA-256 CAS lookup, V2 `.dat` image decode, PDF/GB18030/`.docx`/`.xlsx`/`.pptx` text extraction, macOS `SpeechAnalyzer` SILK transcription, read-only `--stage-dir DIR` (`0400`) delivery, and base64 `--inline` previews (`--index 0`, `--view meta\|path\|text\|preview`) |
+| `sightglass index` | Build or update local dialogue-window FTS5 and optional `float16` vectors (`--days 90` with `0` for all history, `--after`, `--chats`, `--embed`, `--embed-limit N`, `--rebuild`) |
+| `sightglass prune` | Evict old or oversized `cas/sha256/` blobs and orphan bindings while keeping `cas/transcripts/` voice transcripts (owner only; `--max-mb 512`, `--days 30`, `--dry-run`) |
+| `sightglass steward` | Run the resident APFS snapshot publisher, 15s cooldown opportunistic freshness, background lexical sync, and `query.sock` broker (`--source-root`, `--keys-file`, `--interval 300`, `--once`) |
 
 ### Short reads for agents
 
-Use `sightglass sessions --compact` for 8 recent chats, `sightglass read <chat_id> --compact` for 20 messages in one JSONL row, or `sightglass search "project" --compact` for 5 hits with one neighbor on each side. Expand a hit with `sightglass read <chat_id> --around <focus_msg_id> --context 3`. For a single full message or quote, use its enclosing message's `msg_id` with `--context 0`.
+Use `sightglass sessions --compact` for 8 recent chats, `sightglass read <chat_id> --compact` for 20 messages (up to 4,096 characters each) in one JSONL row, or `sightglass search "project" --compact` for 5 hits (up to 1,024 characters each) with one neighbor on each side. Any clipped text or quote includes `omitted_chars` and an inline `…[+N chars truncated]` tail. Expand a hit with `sightglass read <chat_id> --around <focus_msg_id> --context 3`. Passing `--around <msg_id> --context 0` returns the full message, quote, and forwards even when `--compact` or `compact=true` is set.
 
 Within each compact `messages` array, an omitted `sender_id` repeats the previous one. If a short text omits `msg_id`, pass its `time` to `--around` to recover the ID. Search hits keep `focus_msg_id` for direct follow-up.
 
@@ -87,7 +88,7 @@ When the vector index or encoder is unavailable, `auto` and `hybrid` use keyword
 
 ## Thin adapters
 
-- `sightglass-ssh-readonly --profile <name>` binds SSH `authorized_keys` `ForceCommand` without invoking a shell, enforcing non-owner least-privilege ACLs, blocking `steward`/`index`/`--home`/`--profile`/`--stage-dir`, rejecting abbreviated options, and restricting `resource --view` to `meta`, `text` or `preview`. Previews return the image bytes inline as base64 instead of a Mac path.
+- `sightglass-ssh-readonly --profile <name>` binds SSH `authorized_keys` `ForceCommand` without invoking a shell, enforcing non-owner least-privilege ACLs, blocking `steward`/`index`/`prune`/`--home`/`--profile`/`--stage-dir`, rejecting abbreviated options, and restricting `resource --view` to `meta`, `text` or `preview`. Previews return the image bytes inline as base64 instead of a Mac path.
 - `sightglass-mcp` is a stateless stdio bridge (`< 200` lines) exposing five read-only tools: `wechat_status`, `wechat_sessions`, `wechat_read`, `wechat_search`, and `wechat_resource`.
 
 ## macOS native setup

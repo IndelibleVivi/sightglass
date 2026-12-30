@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,9 +21,14 @@ from zoneinfo import ZoneInfo
 
 from sightglass.contracts.errors import SightglassError
 from sightglass.resources.processors import (
+    DOCX_MIME,
     MAX_SOURCE_BYTES,
+    OOXML_MIMES,
+    PPTX_MIME,
     WXGF_MIME,
+    XLSX_MIME,
     decode_text_with_encoding,
+    extract_ooxml_text,
     sniff_mime,
 )
 from sightglass.resources.v2 import V2_MAGIC, decode_wechat_v2_image
@@ -73,6 +79,9 @@ def _ext_for_mime(mime: str, fallback: str | None = None) -> str:
         "image/bmp": "bmp",
         WXGF_MIME: "wxgf",
         "application/pdf": "pdf",
+        DOCX_MIME: "docx",
+        XLSX_MIME: "xlsx",
+        PPTX_MIME: "pptx",
         "text/plain": "txt",
         "audio/silk": "silk",
     }
@@ -170,6 +179,239 @@ class V2ResourceManager:
 
     def _cas_transcript_path(self, key: str) -> Path:
         return self.home.cas_dir / "transcripts" / f"{key}.json"
+
+    def _cas_msg_transcript_path(self, msg_id: str, index: int = 0) -> Path:
+        key = hashlib.sha256(f"{msg_id}:{index}:{self.voice_locale}".encode()).hexdigest()
+        return self.home.cas_dir / "transcripts" / "by_msg" / f"{key}.json"
+
+    def _dirty_chats_path(self) -> Path:
+        return self.home.cas_dir / "transcripts" / ".dirty_chats.json"
+
+    def _mark_chat_dirty(self, chat_id: str) -> None:
+        if not chat_id:
+            return
+        path = self._dirty_chats_path()
+        existing: list[str] = []
+        if path.is_file() and not path.is_symlink():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    existing = [str(x) for x in loaded if isinstance(x, str) and x]
+            except (OSError, ValueError):
+                existing = []
+        if chat_id not in existing:
+            existing.append(chat_id)
+            atomic_write_private(
+                path,
+                json.dumps(existing, ensure_ascii=False).encode("utf-8"),
+                0o600,
+            )
+
+    def _save_msg_transcript(self, msg_id: str, index: int, transcript: dict[str, Any]) -> None:
+        payload = {
+            "text": str(transcript.get("text") or ""),
+            "locale": str(transcript.get("locale") or self.voice_locale),
+            "duration_ms": transcript.get("duration_ms"),
+        }
+        atomic_write_private(
+            self._cas_msg_transcript_path(msg_id, index),
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            0o600,
+        )
+
+    def cached_voice_text(self, msg_id: str, index: int = 0) -> str | None:
+        """Fast lookup for an already-cached voice transcript without hashing SILK bytes."""
+        by_msg = self._cas_msg_transcript_path(msg_id, index)
+        if by_msg.is_file() and not by_msg.is_symlink():
+            try:
+                obj = json.loads(by_msg.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                    return obj["text"]
+            except (OSError, ValueError):
+                pass
+        key = hashlib.sha256(f"{msg_id}:{index}".encode()).hexdigest()
+        binding_path = self._cas_binding_path(key)
+        if not binding_path.is_file() or binding_path.is_symlink():
+            return None
+        try:
+            binding = json.loads(binding_path.read_text(encoding="utf-8"))
+            sha = str(binding.get("sha256") or "")
+        except (OSError, ValueError):
+            return None
+        if len(sha) != 64:
+            return None
+        recipe_key = hashlib.sha256(f"v2.voice.v1:{sha}:{self.voice_locale}".encode()).hexdigest()
+        cache_path = self._cas_transcript_path(recipe_key)
+        if not cache_path.is_file() or cache_path.is_symlink():
+            return None
+        try:
+            transcript = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(transcript, dict) or not isinstance(transcript.get("text"), str):
+            return None
+        try:
+            self._save_msg_transcript(msg_id, index, transcript)
+        except OSError:
+            pass
+        return transcript["text"]
+
+    def hydrate_voice_rows(
+        self,
+        rows: list[dict[str, Any]],
+        profile: CallerProfile,
+        *,
+        transcribe: bool = False,
+        max_transcribe: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Attach cached voice transcripts onto read rows, optionally transcribing uncached ones."""
+        warnings: list[dict[str, Any]] = []
+        transcribed_now = 0
+        limit_warned = False
+        for row in rows:
+            if row.get("kind") != "voice":
+                continue
+            msg_id = str(row.get("msg_id") or "")
+            if not msg_id:
+                continue
+            cached = self.cached_voice_text(msg_id, 0)
+            if cached is not None:
+                row["text"] = cached
+                row["derived"] = True
+                continue
+            if not transcribe:
+                continue
+            if transcribed_now >= max_transcribe:
+                if not limit_warned:
+                    warnings.append(
+                        {
+                            "warning": "voice_transcribe_limit_reached",
+                            "message": (
+                                f"transcribed first {max_transcribe} voice messages; "
+                                "pass around/limit for remaining"
+                            ),
+                        }
+                    )
+                    limit_warned = True
+                continue
+            transcribed_now += 1
+            try:
+                res, _ = self.resource(msg_id, profile, index=0, view="text")
+                row["text"] = str(res.get("text") or "")
+                row["derived"] = True
+            except V2Error as exc:
+                warnings.append(
+                    {
+                        "warning": "voice_transcribe_failed",
+                        "message": exc.message,
+                        "msg_id": msg_id,
+                        "code": exc.code,
+                    }
+                )
+        return warnings
+
+    def prune_cas(
+        self,
+        *,
+        max_bytes: int | None = 512 * 1024 * 1024,
+        max_age_days: float | None = 30.0,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Evict old/oversized CAS blobs and orphan bindings while preserving voice transcripts."""
+        sha_dir = self.home.cas_dir / "sha256"
+        bindings_dir = self.home.cas_dir / "bindings"
+        transcripts_dir = self.home.cas_dir / "transcripts"
+        now = time.time()
+        age_cutoff = (
+            now - float(max_age_days) * 86400.0
+            if max_age_days is not None and max_age_days > 0
+            else None
+        )
+
+        objects: list[tuple[float, int, str, Path]] = []
+        if sha_dir.is_dir():
+            for item in sha_dir.rglob("*"):
+                if item.is_symlink() or not item.is_file():
+                    continue
+                try:
+                    meta = item.lstat()
+                except OSError:
+                    continue
+                objects.append((meta.st_mtime, int(meta.st_size), item.name, item))
+
+        to_remove: list[tuple[float, int, str, Path]] = []
+        keep: list[tuple[float, int, str, Path]] = []
+        for entry in objects:
+            mtime = entry[0]
+            if age_cutoff is not None and mtime < age_cutoff:
+                to_remove.append(entry)
+            else:
+                keep.append(entry)
+
+        keep.sort(key=lambda item: (item[0], item[2]))
+        remaining_bytes = sum(item[1] for item in keep)
+        if max_bytes is not None and max_bytes >= 0:
+            still_keep: list[tuple[float, int, str, Path]] = []
+            for entry in keep:
+                if remaining_bytes > max_bytes:
+                    to_remove.append(entry)
+                    remaining_bytes -= entry[1]
+                else:
+                    still_keep.append(entry)
+            keep = still_keep
+
+        removed_shas = {item[2] for item in to_remove}
+        freed_bytes = sum(item[1] for item in to_remove)
+        if not dry_run:
+            for _, _, _, path in to_remove:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+        removed_bindings = 0
+        if bindings_dir.is_dir():
+            for bpath in bindings_dir.glob("*.json"):
+                if bpath.is_symlink() or not bpath.is_file():
+                    continue
+                orphan = False
+                try:
+                    meta_obj = json.loads(bpath.read_text(encoding="utf-8"))
+                    sha = str(meta_obj.get("sha256") or "") if isinstance(meta_obj, dict) else ""
+                except (OSError, ValueError):
+                    sha = ""
+                    orphan = True
+                if not orphan:
+                    if len(sha) != 64:
+                        orphan = True
+                    elif dry_run:
+                        orphan = sha in removed_shas or not self._cas_object_path(sha).is_file()
+                    else:
+                        orphan = not self._cas_object_path(sha).is_file()
+                if orphan:
+                    removed_bindings += 1
+                    if not dry_run:
+                        try:
+                            bpath.unlink()
+                        except OSError:
+                            pass
+
+        transcripts_preserved = 0
+        if transcripts_dir.is_dir():
+            for tpath in transcripts_dir.rglob("*.json"):
+                if tpath.is_symlink() or not tpath.is_file() or tpath.name.startswith("."):
+                    continue
+                transcripts_preserved += 1
+
+        return {
+            "removed_objects": len(to_remove),
+            "removed_bindings": removed_bindings,
+            "freed_bytes": freed_bytes,
+            "remaining_objects": len(keep),
+            "remaining_bytes": remaining_bytes,
+            "transcripts_preserved": transcripts_preserved,
+            "dry_run": dry_run,
+        }
 
     def _store_cas(self, data: bytes) -> tuple[str, Path, bool]:
         digest = hashlib.sha256(data).hexdigest()
@@ -714,6 +956,9 @@ class V2ResourceManager:
         if view == "text":
             if spec.kind == "voice":
                 transcript = self._transcribe_voice(cas_path.read_bytes(), sha)
+                self._save_msg_transcript(rec.msg_id, spec.index, transcript)
+                if not transcript["cached"]:
+                    self._mark_chat_dirty(rec.chat_id)
                 out: dict[str, Any] = {
                     "msg_id": rec.msg_id,
                     "index": spec.index,
@@ -749,6 +994,23 @@ class V2ResourceManager:
                         text = proc.stdout.decode("utf-8", errors="replace").strip()
                 if not text:
                     text = _extract_pdf_text_fallback(cas_path.read_bytes())
+                return {
+                    "msg_id": rec.msg_id,
+                    "index": spec.index,
+                    "kind": spec.kind,
+                    "view": "text",
+                    "mime": mime,
+                    "sha256": sha,
+                    "cached": mat["cached"],
+                    "text": text,
+                }, warnings
+            if mime in OOXML_MIMES:
+                try:
+                    text = extract_ooxml_text(cas_path.read_bytes(), mime)
+                except SightglassError as exc:
+                    raise V2Error(
+                        "resource_decode_failed", "Office document text extraction failed"
+                    ) from exc
                 return {
                     "msg_id": rec.msg_id,
                     "index": spec.index,
@@ -815,10 +1077,20 @@ class V2ResourceManager:
                 stage_dir=validated_stage,
                 inline=inline,
             ), warnings
-        if mime.startswith("text/") or spec.kind == "voice":
+        if mime.startswith("text/") or mime in OOXML_MIMES or spec.kind == "voice":
             if spec.kind == "voice":
                 transcript = self._transcribe_voice(cas_path.read_bytes(), sha)
+                self._save_msg_transcript(rec.msg_id, spec.index, transcript)
+                if not transcript["cached"]:
+                    self._mark_chat_dirty(rec.chat_id)
                 full_text = str(transcript["text"])
+            elif mime in OOXML_MIMES:
+                try:
+                    full_text = extract_ooxml_text(cas_path.read_bytes(), mime)
+                except SightglassError as exc:
+                    raise V2Error(
+                        "resource_decode_failed", "Office document text extraction failed"
+                    ) from exc
             else:
                 try:
                     full_text, _ = decode_text_with_encoding(cas_path.read_bytes())

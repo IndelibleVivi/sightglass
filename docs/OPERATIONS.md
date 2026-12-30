@@ -58,7 +58,9 @@ sightglass index --days 90 --embed --embed-limit 10
 
 ## Verification & troubleshooting
 
-- `sightglass status --diagnostic` reports `mode` (`broker` vs `direct_snapshot`), `broker_online`, `verified_shards`, `unreadable_shards`, `last_refresh_error`, and `semantic_index` counts.
+- `sightglass status --diagnostic` reports `mode` (`broker` vs `direct_snapshot`), `broker_online`, `verified_shards`, `unreadable_shards`, `last_refresh_error`, `last_embed_error`, `last_index_error`, and `semantic_index` counts.
+- `auto_refresh_seconds` in `config.json` (default `15`, `0` disables) controls Steward's non-blocking opportunistic snapshot freshness check on `sessions`, `read`, and `search`. Background refresh cycles also incrementally sync recent lexical dialogue windows.
+- `sightglass prune [--max-mb 512] [--days 30] [--dry-run]` (owner only) evicts old or oversized `cas/sha256/` blobs and orphan bindings while preserving `cas/transcripts/` voice transcripts.
 - `key_refresh_required` on a single shard isolates that shard without blocking verified shards.
 - `steward_unavailable` means `query.sock` is offline and the caller lacks read access to `keys.json`.
 - `socket_path_in_use` means Steward found an occupied bind path. Check `SIGHTGLASS_SOCKET` and the running Steward. Startup can reclaim a stale socket owned by the current user after a refused connection.

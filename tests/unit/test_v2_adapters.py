@@ -91,6 +91,7 @@ class SshReadonlyAdapterTests(unittest.TestCase):
             "status\nread foo",
             "steward --once",
             "index --days 30",
+            "prune --dry-run",
             "read wxid_allowed --profile owner",
             "read wxid_allowed --home=/tmp/other",
             "resource sgmsg_abc --stage-dir /tmp",

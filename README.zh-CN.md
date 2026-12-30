@@ -56,18 +56,19 @@ stdout 严格输出 UTF-8 JSONL（无命中时输出零行且退出码 `0`）；
 | 命令 | 用途与关键参数 |
 | --- | --- |
 | `sightglass status` | 快照新鲜度、分片校验状态、微信 bundle 版本（仅诊断）、Broker 状态、CAS 占用与索引覆盖（`--diagnostic`） |
-| `sightglass sessions` | 列出最近活跃的私聊与群聊（`--limit 20`、`--kind all\|direct\|group`、`--refresh`） |
+| `sightglass sessions` | 列出最近活跃的私聊与群聊，群摘要带发言人前缀（`--limit 20`、`--kind all\|direct\|group`、`--unread`、`--hours H`、`--refresh`） |
 | `sightglass contacts` | 按备注、昵称或原生 ID 查联系人，重名逐条保留不合并（`--query Q`） |
 | `sightglass groups` | 按备注、群名或 `@chatroom` ID 查群聊（`--query Q`） |
-| `sightglass read <chat>` | 按时间正序输出消息，含 `v6.r2` `Name2Id` 归属、引用回复、有界转发 `<recordinfo>` 与附件元数据（`--limit`、`--hours`、`--around`、`--after`、`--before`、`--context 20`、`--speaker`、`--raw-urls`、`--refresh`） |
-| `sightglass search <query...>` | 对话窗口检索，默认 `--scope all` 同时覆盖私聊与群聊（`--chats`、`--days 30`、`--after`、`--before`、`--mode auto\|lexical\|hybrid\|semantic`、`--rerank`、`--window 3`、`--limit 30`、`--raw-urls`） |
-| `sightglass resource <msg_id>` | 命中私有 SHA-256 CAS，按需解码 V2 `.dat` 图片、提取 PDF/GB18030 文本、用 `SpeechAnalyzer` 转写 SILK 语音，可通过 `--stage-dir DIR` 投递只读副本（`0400`），或用 `--inline` 以 base64 返回预览（`--index 0`、`--view meta\|path\|text\|preview`） |
-| `sightglass index` | 构建或增量更新本地 FTS5 与可选 `float16` 向量索引（`--days 90`、`--after`、`--chats`、`--embed`、`--embed-limit N`、`--rebuild`） |
-| `sightglass steward` | 启动常驻 APFS 快照发布器与 `query.sock` 代理（`--source-root`、`--keys-file`、`--interval 300`、`--once`） |
+| `sightglass read <chat>` | 按时间正序输出消息，含 `v6.r2` `Name2Id` 归属、群名片、引用回复、全量 64 条转发 `<recordinfo>`、位置/名片/视频号/转账/红包/拍一拍/笔记解析、已缓存语音转写与附件元数据（`--limit`、`--hours`、`--around`、`--after`、`--before`、`--context 20`、`--speaker`、`--transcribe`、`--raw-urls`、`--refresh`） |
+| `sightglass search <query...>` | 对话窗口检索，默认 `--scope all` 同时覆盖私聊与群聊（`--chats`、`--days 30` 且 `0` 代表全量历史、`--after`、`--before`、`--mode auto\|lexical\|hybrid\|semantic`、`--rerank`、`--window 3`、`--limit 30`、`--raw-urls`） |
+| `sightglass resource <msg_id>` | 命中私有 SHA-256 CAS，按需解码 V2 `.dat` 图片、提取 PDF/GB18030/`.docx`/`.xlsx`/`.pptx` 文本、用 `SpeechAnalyzer` 转写 SILK 语音，可通过 `--stage-dir DIR` 投递只读副本（`0400`），或用 `--inline` 以 base64 返回预览（`--index 0`、`--view meta\|path\|text\|preview`） |
+| `sightglass index` | 构建或增量更新本地 FTS5 与可选 `float16` 向量索引（`--days 90` 且 `0` 代表全量历史、`--after`、`--chats`、`--embed`、`--embed-limit N`、`--rebuild`） |
+| `sightglass prune` | 清理超期或超限的 `cas/sha256/` 大文件与失效绑定，完整保留 `cas/transcripts/` 语音转写（仅限 owner；`--max-mb 512`、`--days 30`、`--dry-run`） |
+| `sightglass steward` | 启动常驻 APFS 快照发布器、15 秒冷却按需鲜度检查、后台词法同步与 `query.sock` 代理（`--source-root`、`--keys-file`、`--interval 300`、`--once`） |
 
 ### Agent 快速阅读
 
-用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息，`sightglass search "项目" --compact` 看前 5 个命中及其前后各 1 条消息。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中。只需一条消息或其中的完整引用时，传入这条消息本身的 `msg_id`，加上 `--context 0`。
+用 `sightglass sessions --compact` 看最近 8 个会话，`sightglass read <chat_id> --compact` 用一行 JSONL 读最近 20 条消息（单条最多 4,096 字），`sightglass search "项目" --compact` 看前 5 个命中（单条最多 1,024 字）及其前后各 1 条消息。发生任何正文或引用裁剪时，除 `truncated: true` 外还会附带 `omitted_chars` 并在文本末尾直接拼入 `…[+N chars truncated]`。用 `sightglass read <chat_id> --around <focus_msg_id> --context 3` 展开某个命中；传入 `--around <msg_id> --context 0` 时，即使带着 `--compact` 或 `compact=true` 也会返回未裁剪的全文、引用与转发记录。
 
 每个精简结果的 `messages` 数组独立解读，省略的 `sender_id` 沿用上一条。短文本若省略了 `msg_id`，把它的 `time` 传给 `--around` 即可找回 ID。搜索命中可直接用 `focus_msg_id` 展开。
 
@@ -87,7 +88,7 @@ Sightglass 按对话窗口建索引。消息间隔超过 20 分钟就切开，�
 
 ## 薄适配器
 
-- `sightglass-ssh-readonly --profile <name>` 供 SSH `authorized_keys` `ForceCommand` 使用，不启动 shell，强制绑定非 owner 最小权限 profile，拦截 `steward`/`index`/`--home`/`--profile`/`--stage-dir`，拒绝缩写参数，并将 `resource --view` 限制为 `meta`、`text` 或 `preview`。预览以 base64 随结果返回图片字节，不返回 Mac 上的路径。
+- `sightglass-ssh-readonly --profile <name>` 供 SSH `authorized_keys` `ForceCommand` 使用，不启动 shell，强制绑定非 owner 最小权限 profile，拦截 `steward`/`index`/`prune`/`--home`/`--profile`/`--stage-dir`，拒绝缩写参数，并将 `resource --view` 限制为 `meta`、`text` 或 `preview`。预览以 base64 随结果返回图片字节，不返回 Mac 上的路径。
 - `sightglass-mcp` 是不足 200 行的无状态 stdio 桥接，仅暴露 `wechat_status`、`wechat_sessions`、`wechat_read`、`wechat_search`、`wechat_resource` 五个只读工具。
 
 ## macOS 本机接入

@@ -852,6 +852,36 @@ class HybridSearchBehaviorTests(unittest.TestCase):
         self.assertGreaterEqual(len(rows), 2)
         self.assertEqual(rows[0]["retrieval_mode"], "lexical_reranked")
 
+    def test_voice_transcript_enters_search_windows_via_dirty_chat_resync(self) -> None:
+        voice_rec = replace(
+            _rec(self.direct, 99, 1_735_000_050, ""),
+            local_type=34,
+            raw_content='<msg><voicemsg voicelength="1500"/></msg>',
+        )
+        self.records[self.direct.username].append(voice_rec)
+        idx = V2SearchIndex(self.home, config={"timezone": "Asia/Shanghai"})
+        idx.sync_windows(self.engine)  # type: ignore[arg-type]
+        # Mark chat dirty as V2ResourceManager does after transcribing an existing voice row.
+        dirty_path = self.home.cas_dir / "transcripts" / ".dirty_chats.json"
+        dirty_path.parent.mkdir(parents=True, exist_ok=True)
+        dirty_path.write_text(json.dumps([self.direct.chat_id]), encoding="utf-8")
+        transcripts = {voice_rec.msg_id: "周五晚七点一起吃火锅"}
+        idx.sync_windows(
+            self.engine,  # type: ignore[arg-type]
+            voice_text_lookup=transcripts.get,
+        )
+        self.assertFalse(dirty_path.exists())
+        rows, _ = idx.search(
+            self.engine,  # type: ignore[arg-type]
+            "火锅",
+            CallerProfile.owner_default(),
+            days=0,
+            auto_sync=False,
+            voice_text_lookup=transcripts.get,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["focus_msg_id"], voice_rec.msg_id)
+
 
 if __name__ == "__main__":
     unittest.main()

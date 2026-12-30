@@ -799,6 +799,65 @@ private struct StorageProbe {
         self.assertEqual(list(output.iterdir()), [marker])
         self.assertEqual(marker.read_bytes(), b"existing-helper")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Swift/AppKit contract is macOS-only")
+    def test_real_swift_binding_tolerates_device_renumbering_with_volume_uuid(self) -> None:
+        import shutil
+
+        compiler = shutil.which("swiftc")
+        if compiler is None:
+            self.skipTest("Swift compiler unavailable")
+        repository = Path(__file__).resolve().parents[2]
+        source = repository / "swift/sightglass-source-access/SightglassSourceAccess.swift"
+        prefix = source.read_text().split("@main\nprivate struct Main {", 1)[0]
+        driver = r'''
+@main
+private struct BindingProbe {
+    static func main() {
+        let stored = StoredItem(
+            identity: ItemIdentity(path: "/synthetic/account", inode: 42, device: 1,
+                                   kind: "account_directory"),
+            bookmark: "YQ==",
+            stale: false,
+            volumeUUID: "VOL-1234"
+        )
+        let rebooted = ItemIdentity(path: "/synthetic/account", inode: 42, device: 2,
+                                    kind: "account_directory")
+        let replaced = ItemIdentity(path: "/synthetic/account", inode: 99, device: 1,
+                                    kind: "account_directory")
+        guard matchesStoredBinding(stored, expected: rebooted) else { exit(1) }
+        guard !matchesStoredBinding(stored, expected: replaced) else { exit(2) }
+        let jsonOld = Data("""
+        {
+            "identity": {
+                "path": "/synthetic/account",
+                "inode": 42,
+                "device": 1,
+                "kind": "account_directory"
+            },
+            "bookmark": "YQ==",
+            "stale": false
+        }
+        """.utf8)
+        guard let decoded = try? JSONDecoder().decode(StoredItem.self, from: jsonOld),
+              decoded.volumeUUID == nil,
+              matchesStoredBinding(decoded, expected: rebooted)
+        else { exit(3) }
+        print("ok")
+    }
+}
+'''
+        program = self.root / "BindingProbe.swift"
+        program.write_text(prefix + driver)
+        executable = self.root / "BindingProbe"
+        built = subprocess.run(
+            [compiler, "-parse-as-library", str(program), "-o", str(executable)],
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr.decode(errors="replace"))
+        res = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "ok"), res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,10 @@ def _build_parser(*, allow_abbrev: bool = True) -> argparse.ArgumentParser:
     p_sessions = add_command("sessions", "List recent direct and group conversations")
     p_sessions.add_argument("--limit", type=int, default=None)
     p_sessions.add_argument("--kind", choices=("all", "direct", "group"), default="all")
+    p_sessions.add_argument("--unread", action="store_true", help="Show only unread conversations")
+    p_sessions.add_argument(
+        "--hours", type=float, default=None, help="Filter to conversations active in last N hours"
+    )
     p_sessions.add_argument("--refresh", action="store_true")
     p_sessions.add_argument(
         "--compact", action="store_true", help="Omit raw IDs and default to 8 chats"
@@ -283,6 +287,11 @@ def _build_parser(*, allow_abbrev: bool = True) -> argparse.ArgumentParser:
     p_read.add_argument("--before", default=None)
     p_read.add_argument("--context", type=int, default=None)
     p_read.add_argument("--speaker", default=None)
+    p_read.add_argument(
+        "--transcribe",
+        action="store_true",
+        help="Transcribe uncached voice messages in the returned page",
+    )
     p_read.add_argument("--raw-urls", action="store_true")
     p_read.add_argument("--refresh", action="store_true")
     p_read.add_argument(
@@ -306,7 +315,7 @@ def _build_parser(*, allow_abbrev: bool = True) -> argparse.ArgumentParser:
     p_search.add_argument("query", nargs="+")
     p_search.add_argument("--scope", choices=("all", "groups", "direct"), default="all")
     p_search.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
-    p_search.add_argument("--days", type=int, default=30)
+    p_search.add_argument("--days", type=int, default=30, help="default: 30; 0 for all history")
     p_search.add_argument("--after", default=None)
     p_search.add_argument("--before", default=None)
     p_search.add_argument(
@@ -324,12 +333,23 @@ def _build_parser(*, allow_abbrev: bool = True) -> argparse.ArgumentParser:
     )
 
     p_index = add_command("index", "Build or update local dialogue-window search index")
-    p_index.add_argument("--days", type=int, default=90)
+    p_index.add_argument("--days", type=int, default=90, help="default: 90; 0 for all history")
     p_index.add_argument("--after", default=None)
     p_index.add_argument("--chats", default=None, help="Comma-separated chat IDs or usernames")
     p_index.add_argument("--embed", action="store_true")
     p_index.add_argument("--embed-limit", type=int, default=None)
     p_index.add_argument("--rebuild", action="store_true")
+
+    p_prune = add_command(
+        "prune", "Evict old or oversized CAS blobs while keeping voice transcripts (owner only)"
+    )
+    p_prune.add_argument(
+        "--max-mb", type=float, default=512.0, help="Max retained CAS blob size in MiB (0 = none)"
+    )
+    p_prune.add_argument(
+        "--days", type=float, default=30.0, help="Evict blobs older than N days (0 = disable age)"
+    )
+    p_prune.add_argument("--dry-run", action="store_true", help="Report evictions without deleting")
 
     p_steward = add_command("steward", "Run the resident snapshot Steward and query.sock broker")
     p_steward.add_argument("--source-root", default=None)
@@ -348,6 +368,10 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
         req_args = {"diagnostic": bool(args.diagnostic)}
     elif cmd == "sessions":
         req_args = {"limit": args.limit, "kind": args.kind}
+        if args.unread:
+            req_args["unread"] = True
+        if args.hours is not None:
+            req_args["hours"] = args.hours
     elif cmd == "contacts":
         req_args = {"query": args.query}
     elif cmd == "groups":
@@ -364,6 +388,8 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "speaker": args.speaker,
             "raw_urls": bool(args.raw_urls),
         }
+        if args.transcribe:
+            req_args["transcribe"] = True
     elif cmd == "resource":
         req_args = {
             "msg_id": args.msg_id,
@@ -396,6 +422,12 @@ def _request_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "embed": bool(args.embed),
             "embed_limit": args.embed_limit,
             "rebuild": bool(args.rebuild),
+        }
+    elif cmd == "prune":
+        req_args = {
+            "max_mb": args.max_mb,
+            "days": args.days,
+            "dry_run": bool(args.dry_run),
         }
     if hasattr(args, "compact"):
         req_args = query_args(cmd, compact=args.compact, **req_args)

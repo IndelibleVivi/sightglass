@@ -55,20 +55,25 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
     def wechat_sessions(
         limit: int | None = None,
         kind: Literal["all", "direct", "group"] = "all",
+        unread: bool = False,
+        hours: float | None = None,
         refresh: bool = False,
         compact: bool = True,
     ) -> _Result:
-        return _call("sessions", compact=compact, refresh=refresh, limit=limit, kind=kind)
+        extra: dict[str, Any] = {}
+        if unread:
+            extra["unread"] = True
+        if hours is not None:
+            extra["hours"] = hours
+        return _call("sessions", compact=compact, refresh=refresh, limit=limit, kind=kind, **extra)
 
     @server.tool(
         name="wechat_read",
         description=(
-            "Read 20 messages or 3 each side of around (msg_id or time). In compact "
-            "results a missing sender_id repeats the previous sender's ID on this page. "
-            "Use time as around to recover an omitted msg_id. For attachments use msg_id. "
-            "To expand a truncated message or quote, pass compact=false, "
-            "around=the enclosing msg_id and context=0. Full reads default to 100 messages "
-            "or 20 on each side."
+            "Read 20 messages (up to 4096 chars each) or 3 each side of around. "
+            "Missing sender_id repeats the previous ID on this page; use time as around "
+            "for omitted msg_id. Truncated previews carry an inline tail; expand one message "
+            "with around=msg_id and context=0. transcribe=true transcribes uncached voice."
         ),
     )
     def wechat_read(
@@ -80,10 +85,12 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
         before: str | None = None,
         context: int | None = None,
         speaker: str | None = None,
+        transcribe: bool = False,
         raw_urls: bool = False,
         refresh: bool = False,
         compact: bool = True,
     ) -> _Result:
+        extra: dict[str, Any] = {"transcribe": True} if transcribe else {}
         return _call(
             "read",
             compact=compact,
@@ -97,6 +104,7 @@ def build_mcp_server(*, home: V2Home | None = None, profile: str | None = None) 
             context=context,
             speaker=speaker,
             raw_urls=raw_urls,
+            **extra,
         )
 
     @server.tool(

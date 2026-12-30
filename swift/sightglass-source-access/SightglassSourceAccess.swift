@@ -37,6 +37,25 @@ private struct StoredItem: Codable {
     let identity: ItemIdentity
     let bookmark: String
     let stale: Bool
+    let volumeUUID: String?
+
+    init(identity: ItemIdentity, bookmark: String, stale: Bool, volumeUUID: String? = nil) {
+        self.identity = identity
+        self.bookmark = bookmark
+        self.stale = stale
+        self.volumeUUID = volumeUUID
+    }
+}
+
+private func volumeUUID(for url: URL) -> String? {
+    try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+}
+
+private func matchesStoredBinding(_ stored: StoredItem, expected: ItemIdentity) -> Bool {
+    !stored.stale
+        && stored.identity.kind == expected.kind
+        && stored.identity.path == expected.path
+        && stored.identity.inode == expected.inode
 }
 
 private struct StoredCapability: Codable {
@@ -433,7 +452,12 @@ private func makeStoredItem(_ url: URL) throws -> StoredItem {
         throw HelperError(code: "source_access_root_invalid")
     }
     let item = try identity(url, kind: kind, requireAccountLayout: false)
-    return StoredItem(identity: item, bookmark: data.base64EncodedString(), stale: false)
+    return StoredItem(
+        identity: item,
+        bookmark: data.base64EncodedString(),
+        stale: false,
+        volumeUUID: volumeUUID(for: url)
+    )
 }
 
 private func picker(title: String, message: String, expected: ItemIdentity) throws -> URL {
@@ -554,9 +578,7 @@ private func lease(_ request: Request) throws -> Response {
     guard proofMatches(receiverProof, verifier: capability.receiverVerifier) else {
         throw HelperError(code: "source_access_receiver_unauthorized")
     }
-    guard capability.account.identity == expectedAccount,
-          capability.account.stale == false
-    else {
+    guard matchesStoredBinding(capability.account, expected: expectedAccount) else {
         throw HelperError(code: "source_access_account_binding_changed")
     }
     guard request.includeSharedConfig == (
@@ -569,10 +591,10 @@ private func lease(_ request: Request) throws -> Response {
     if let expectedShared = request.expectedSharedConfig,
        let expectedMeta = request.expectedSharedConfigMeta
     {
-        guard capability.sharedConfig?.identity == expectedShared,
-              capability.sharedConfig?.stale == false,
-              capability.sharedConfigMeta?.identity == expectedMeta,
-              capability.sharedConfigMeta?.stale == false
+        guard let storedShared = capability.sharedConfig,
+              let storedMeta = capability.sharedConfigMeta,
+              matchesStoredBinding(storedShared, expected: expectedShared),
+              matchesStoredBinding(storedMeta, expected: expectedMeta)
         else {
             throw HelperError(code: "source_access_shared_config_binding_changed")
         }
@@ -580,9 +602,7 @@ private func lease(_ request: Request) throws -> Response {
     let returnedShared = request.includeSharedConfig ? capability.sharedConfig : nil
     let returnedSharedMeta = request.includeSharedConfig ? capability.sharedConfigMeta : nil
     let accountURL = try resolve(capability.account, expectedKind: "account_directory")
-    guard accountURL.standardizedFileURL.path == expectedAccount.path,
-          accountURL.startAccessingSecurityScopedResource()
-    else {
+    guard accountURL.startAccessingSecurityScopedResource() else {
         throw HelperError(code: "source_access_capability_denied")
     }
     var sharedScope: URL?
@@ -593,19 +613,41 @@ private func lease(_ request: Request) throws -> Response {
         accountURL.stopAccessingSecurityScopedResource()
     }
     do {
-        if let item = returnedShared {
+        guard try identity(
+            accountURL, kind: "account_directory", requireAccountLayout: true
+        ) == expectedAccount,
+            capability.account.volumeUUID == nil
+                || volumeUUID(for: accountURL) == capability.account.volumeUUID
+        else {
+            throw HelperError(code: "source_access_account_binding_changed")
+        }
+        if let item = returnedShared, let expectedShared = request.expectedSharedConfig {
             let url = try resolve(item, expectedKind: "shared_config_file")
             guard url.startAccessingSecurityScopedResource() else {
                 throw HelperError(code: "source_access_capability_denied")
             }
             sharedScope = url
+            guard try identity(
+                url, kind: "shared_config_file", requireAccountLayout: false
+            ) == expectedShared,
+                item.volumeUUID == nil || volumeUUID(for: url) == item.volumeUUID
+            else {
+                throw HelperError(code: "source_access_shared_config_binding_changed")
+            }
         }
-        if let item = returnedSharedMeta {
+        if let item = returnedSharedMeta, let expectedMeta = request.expectedSharedConfigMeta {
             let url = try resolve(item, expectedKind: "shared_config_meta_file")
             guard url.startAccessingSecurityScopedResource() else {
                 throw HelperError(code: "source_access_capability_denied")
             }
             sharedMetaScope = url
+            guard try identity(
+                url, kind: "shared_config_meta_file", requireAccountLayout: false
+            ) == expectedMeta,
+                item.volumeUUID == nil || volumeUUID(for: url) == item.volumeUUID
+            else {
+                throw HelperError(code: "source_access_shared_config_binding_changed")
+            }
         }
         let response = Response(
             schema: protocolSchema, ok: true, mode: "lease", nonce: request.nonce,

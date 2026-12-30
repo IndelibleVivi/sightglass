@@ -25,6 +25,7 @@ class CompactCliArgumentTests(unittest.TestCase):
             ["groups", "--compact"],
             ["resource", "sgmsg_demo", "--compact"],
             ["index", "--compact"],
+            ["prune", "--compact"],
             ["steward", "--compact"],
         )
         for argv in cases:
@@ -151,3 +152,20 @@ class CompactCliExecutionTests(unittest.TestCase):
         self.assertEqual(requested["args"], {"limit": 8, "kind": "all"})
         self.assertNotIn("compact", requested)
         self.assertEqual(json.loads(self.out.getvalue()), row)
+
+    def test_sessions_filters_and_read_transcribe_flags(self) -> None:
+        sess_req = _request_from_args(
+            _build_parser().parse_args(["sessions", "--unread", "--hours", "6", "--compact"])
+        )
+        self.assertTrue(sess_req["args"]["unread"])
+        self.assertEqual(sess_req["args"]["hours"], 6.0)
+
+        read_req = _request_from_args(
+            _build_parser().parse_args(["read", "sgchat_demo", "--transcribe"])
+        )
+        self.assertTrue(read_req["args"]["transcribe"])
+
+        prune_req = _request_from_args(
+            _build_parser().parse_args(["prune", "--max-mb", "128", "--days", "14", "--dry-run"])
+        )
+        self.assertEqual(prune_req["args"], {"max_mb": 128.0, "days": 14.0, "dry_run": True})
