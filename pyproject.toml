@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 dependencies = [
   "cryptography>=45,<51",
   "httpx>=0.28,<1",
-  "mcp[cli]>=1.22.0,<2",
+  "mcp>=1.22.0,<2",
   "zstandard>=0.22,<1",
 ]
 
@@ -23,7 +23,6 @@ dev = [
   "ruff>=0.12,<1",
 ]
 macos-wechat = [
-  "imageio-ffmpeg>=0.6,<1",
   "pyobjc-framework-Cocoa>=10,<13; sys_platform == 'darwin'",
   "pyobjc-framework-Security>=10,<13; sys_platform == 'darwin'",
   "sqlcipher3==0.6.2; sys_platform == 'darwin'",

@@ -24,22 +24,17 @@ import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from sightglass.contracts.errors import SightglassError
 
 IMAGE_RESOURCE_DATABASE = "message/message_resource.db"
 IMAGE_HARDLINK_DATABASE = "hardlink/hardlink.db"
-IMAGE_AUXILIARY_DATABASES: tuple[str, ...] = (
-    IMAGE_RESOURCE_DATABASE,
-    IMAGE_HARDLINK_DATABASE,
-)
 
 # The stored payload is always a digest-named ``.dat`` entry. ``_h``/``_M``/``_t``/
 # ``_t_M`` are the only suffixes observed beside it; anything else is not used as a
 # file name.
 IMAGE_FILE_NAME = re.compile(r"^([0-9a-f]{32})(?:_h|_M|_t|_t_M)?\.dat$")
-IMAGE_STEM = re.compile(r"[0-9a-f]{32}")
 _LOWER_HEX_32 = re.compile(r"[0-9a-f]{32}")
 _MAX_PACKED_INFO_BYTES = 512 * 1024
 _MAX_PROTOBUF_FIELDS = 4096
@@ -147,19 +142,6 @@ class NativeImageEntry:
 
     directory: tuple[str, ...]
     stem: str
-
-
-class NativeImageMapping(Protocol):
-    """Capability the resolver needs from one image mapping source."""
-
-    def entry_for(
-        self,
-        *,
-        conversation_source_id: str,
-        local_id: int,
-        month: str,
-        xml_digest: str | None,
-    ) -> NativeImageEntry | None: ...
 
 
 class NativeImageIndex:

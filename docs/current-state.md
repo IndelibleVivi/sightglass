@@ -1,6 +1,6 @@
 # Current state
 
-Updated 2026-12-31. This page tracks public source and verification status. Private account details, credentials, host paths, and live acceptance receipts belong strictly outside Git.
+Updated 2027-01-01. This page tracks public source and verification status. Private account details, credentials, host paths, and live acceptance receipts belong strictly outside Git.
 
 ## Sightglass v2 (`2.0.0.dev0` on `main`)
 
@@ -8,6 +8,7 @@ The default checkout contains `V2-M0` through `V2-M5` ([implementation plan](IMP
 
 ### Delivered surface
 
+- **Runtime dependencies:** The MCP bridge uses the base SDK. The macOS extra supplies SQLCipher and the system bindings. Sightglass reads operator-supplied keys through the v2 configuration loader and verifies each shard before use.
 - **Console entrypoints (`pyproject.toml`):** `sightglass`, `sightglass-ssh-readonly`, and `sightglass-mcp` (`src/sightglass/v2/mcp.py`, `< 200` lines, 5 stateless tools).
 - **Compact reading:** Sessions, reads and search default to [compact results](MCP-CONTRACT.md) over MCP; CLI and SSH opt in with `--compact`. Compact `read` keeps up to 4,096 chars per message (`search`: 1,024; quotes: 256; forwards: 8), appends `…[+N chars truncated]` with `omitted_chars` on clips, and returns full untruncated messages, quotes, and forwards when expanding a single anchor (`around` + `context=0`).
 - **Daily triage, freshness & diagnostics:** `sessions --unread`/`--hours` with group sender prefixes, unique-substring `_resolve_chat` (ambiguous names still fail closed with `chat_ambiguous`), 15s cooldown non-blocking opportunistic snapshot checks, background lexical window sync after snapshot refreshes, and `last_embed_error` / `last_index_error` in `status --diagnostic`.

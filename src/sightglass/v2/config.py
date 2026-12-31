@@ -285,11 +285,6 @@ class KeyStore:
     db_keys: dict[str, str]
     image_aes_key: bytes | None = None
     image_xor_key: int | None = None
-    sticker_key: bytes | None = None
-
-    def key_for(self, relative: str) -> bytes | None:
-        raw = self.db_keys.get(relative)
-        return bytes.fromhex(raw) if raw else None
 
     def key_hex_for(self, relative: str) -> str | None:
         return self.db_keys.get(relative)
@@ -335,7 +330,6 @@ class KeyStore:
 
         image_aes_key: bytes | None = None
         image_xor_key: int | None = None
-        sticker_key: bytes | None = None
 
         raw_img_key = meta_section.get("image_aes_key")
         if isinstance(raw_img_key, str) and raw_img_key.strip():
@@ -367,19 +361,8 @@ class KeyStore:
             except RuntimeError as exc:
                 raise V2Error("config_invalid", "invalid image_xor_key in keys.json") from exc
 
-        raw_sticker = meta_section.get("sticker_key")
-        if isinstance(raw_sticker, str) and raw_sticker.strip():
-            cleaned = raw_sticker.strip()
-            if re.fullmatch(r"[0-9a-fA-F]{32}", cleaned):
-                sticker_key = bytes.fromhex(cleaned)
-            else:
-                sticker_key = (
-                    cleaned.encode("utf-8")[:16] if len(cleaned.encode("utf-8")) == 16 else None
-                )
-
         return cls(
             db_keys=db_keys,
             image_aes_key=image_aes_key,
             image_xor_key=image_xor_key,
-            sticker_key=sticker_key,
         )
